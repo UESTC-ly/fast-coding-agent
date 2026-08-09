@@ -304,6 +304,8 @@ def _finalise_trace(
     record.tokens_fastpath = by_phase.get("fastpath", 0)
     record.tokens_fullagent = by_phase.get("fullagent", 0)
     record.tokens_total = s.get("automatic_total", 0)
+    record.model_calls = s.get("calls", 0)
+    record.retried_calls = s.get("retried_calls", 0)
     store.write(record)
 
 

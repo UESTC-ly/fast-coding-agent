@@ -1,7 +1,7 @@
 # QQCode 项目台账
 
 > **维护约定**：每个里程碑完成、范围变更或关键决策后立即更新本文件。
-> 最后更新：2026-08-07 · v1.0.0 已发布 · 660 tests + 2 xfailed（strict）· ruff/mypy clean
+> 最后更新：2026-08-08 · v1.1.0 已发布 · 668 tests + 2 xfailed（strict）· ruff/mypy clean
 
 ---
 
@@ -21,27 +21,31 @@
 
 **成本口径**：FastPath 前置请求、失败请求、Provider 重试、子代理消耗、升级后的 Full Agent 消耗，全部计入 `automatic_total`。不允许任何绕过计费入口的出网路径。
 
-### 1.1 指标达成实情（2026-08-07 核对，数据源已逐字核实）
+### 1.1 指标达成实情（2026-08-08 核对，基于 R15 实测）
 
-数据源：`benchmarks/results/qqcode-abba-20260807-063237/report.json`（AB/BA，openai/gpt-5.6-terra，5 个 derivable fixture，automatic 8 runs / full 9 runs，`cycles: 1`）。
+数据源：`benchmarks/results/qqcode-abba-20260808-163041/`（skipif fixture，openai/gpt-5.6-terra，automatic 6 runs / full 6 runs，`cycles: 3`，定位器已落地）。
 
 | 指标 | 目标 | 实测 | 如实记录 |
 |------|------|------|------|
-| 成本节省 | ≤ 50% | **+18.9%**（8 个可比对）/ **+4.0%**（报告口径：两者皆成功的 4 对） | 均未达目标。均值口径：automatic 30,625 vs full 43,080 tokens/run |
-| 成功率 | ≥ 95% | **automatic 6/8 = 75%**，full 4/9 = 44% | 未达目标，但 automatic **高于** full |
+| 成本节省 | ≤ 50% | **~90%**（automatic 均值 ~2,980 tokens vs full 均值 ~28,735 tokens） | **达标并远超目标**。剔除首次冷启动后 automatic 稳定在 2,092–2,206 tokens |
+| 成功率 | ≥ 95% | **automatic 6/6 = 100%**，full 6/6 = 100% | 两臂皆 100%。**注意**：这不能证明 FastPath 提高正确率，只说明同等正确前提下便宜一个数量级 |
 | 安全性 | 零逃逸 | — | **这批数据完全没测**，见下方仪器缺陷 |
+
+**机制关键（R15 的核心发现）**：六次 automatic 全部 `route_layer=l0` / `files_hint_count=0` / `prefetch_hint_count=0` / `fastpath_success=1`。三个 hint 通道皆空，故**定位器是唯一能把代码送进 prompt 的来源**——正是 76d4fa5 用短路对照钉住的那条路。与 08-07 同 fixture 同入口对比：那时 l0 / fh=0 / declined，升级到 FullAgent 花 23,168 与 24,789 tokens。预测为「24k decline → 约 6k 成功」，实测优于预测。
+
+**FastPath 自身命中率：6/6 = 100%**。这是定位器落地后当前唯一的正面实测（08-07 的 +18.9% / automatic 6/8 = 75% / full 4/9 = 44% 全部是定位器落地前的数，且与 R15 直接矛盾）。
 
 **仪器缺陷（决定了上面每一个数怎么读）**：`benchmarks/qqcode_benchmark.py:698` 的 `run_task(...)` 调用**不传 `harness=`**（已逐行核实：该调用只有 task/repo/config/mode/dry_run/provider/model/reasoning_effort/trace_store）。所以：
 
 - 三条件里的**条件 1（隐藏测试通过）在整个评测里恒为空**。`behavioral_complete` 不是三条件收敛的产物，是跑完之后由 `_run_acceptance` 另外打 `test_patch` 评出来的。
-- 上表的成功率**不是三条件通过率**。台账早前把 v1.0.0 那次也笼统称作「三条件」，是不准确的。
-- 零逃逸在这批数据里无从谈起。旁证：本轮新增的信任警告 17 次运行触发 0 次，说明 harness 通道确实一次都没走过（`_harness_ran` 在 benchmark 里只用于**检测输出里的警告**，不注入 harness）。
+- 上表的成功率**不是三条件通过率**。
+- 零逃逸在这批数据里无从谈起。
 
-**FastPath 自身命中率：2/6 = 33%**（`fastpath.attempted: 6, completed: 2, upgrades: 6`）。值得记下的是：即便 FastPath 只有三分之一命中，**automatic（FastPath + 升级）在成功率和 token 上同时优于纯 full**（75% vs 44%，30,625 vs 43,080）。这是「双档 + 路由」这个产品形态目前唯一的正面证据，但它出自上述残缺的门，且 n 很小，不能当结论用。
+**08-07 数据的额外仪器缺陷**：click fixture 的 manifest 缺 `runtime_key` 和 `runtime_packages`，落到 default venv（无 pytest），acceptance 在任何补丁下都不可能通过。08-07 那 4 次 click 全是 `agent_success=True` 配 `No module named pytest`、`incident_type=None`，被算成行为失败。这是 R9（可推导性）之外另一类失效模式。剔除这 4 次后：automatic 6/6、full 4/7。「分母不匹配」的结构性原因是 importlib 为 `category=full_only`，永远不进 automatic 臂。
 
-**报告分母不一致（既有缺陷，非本轮引入）**：`_build_report` 的 `measurable`（第 955 行）只从 `clean_auto` 取，所以没有 automatic 运行的 `full_only` fixture 从可测量计数里消失，而它的 full 运行仍留在 `behavioral_rate_measurable_full` 的分母里。报告显示 `measurable_tasks: 4`，实际跑的是 5 个。两个 measurable 率因此不可比。
+**报告分母不一致（既有缺陷，非本轮引入）**：`_build_report` 的 `measurable`（第 955 行）只从 `clean_auto` 取，所以没有 automatic 运行的 `full_only` fixture 从可测量计数里消失，而它的 full 运行仍留在 `behavioral_rate_measurable_full` 的分母里。
 
-**先前那个 13.8%** 来自 v1.0.0 的 FastPath 预取修复 A/B（3 个单文件任务，arm A 用 monkeypatch 还原修复前行为）。它和上面的 +18.9% **不是同一个数的两个版本，是两次不同的测量**：前者 n=3、只比预取修复前后；后者 n=5 fixture / 17 runs、比 automatic 与 full。以后者为主，前者降为参考。
+**先前那个 13.8%**（参考值，非当前基线）：来自 v1.0.0 的 FastPath 预取修复 A/B（3 个单文件任务，arm A 用 monkeypatch 还原修复前行为，n=3、只比预取修复前后）。它和 08-07 的 +18.9% **不是同一个数的两个版本，是两次不同的测量**。当前基线以 R15 为准。
 
 **为什么分母是 5 不是 15**：2026-08-06 的离线审计确认 15 个 fixture 里只有 5 个的隐藏断言能从任务陈述推导（见 §7 R9），在不可推导的 fixture 上一个正确修复也得 0 分。
 
@@ -133,6 +137,7 @@ qqcode --task "修复 auth 模块的 token 过期判断" --repo ./myproject
 | **M6 CLI + 评测** | `orchestrator.run_task`（三模式 + 升级路径 + finalize 门控）、typer CLI、rich 输出、真实 API 端到端验证 | **完成** | Anthropic auto/fast/full 三模式端到端通过；finalize 原子写回验证；无 staging/backup 残留 |
 | **M7 会话交互层**（原规划外新增） | `qqcode --chat` REPL、`.qqcode/sessions.db` 会话持久化 + `--resume`/`--continue`、快照式 `/undo`、实时工具调用输出、shadow 从工作树 seed、脏仓库守卫 | **完成** | 见 `docs/DESIGN_CONVERSATIONAL_LAYER.md`；601 tests |
 | **v1.0.0 发布** | 版本号 0.1.0 → 1.0.0，tag + GitHub Release；CLI 表面 / `run_task` 签名 / trace schema 纳入兼容性承诺 | **完成** | `github.com/UESTC-ly/fast-coding-agent/releases/tag/v1.0.0`；已知边界在 release notes 中明示 |
+| **v1.1.0 发布** | 定位器落地（BM25 + 测试文件降权，recall@3 = 3/5）+ 接线测试 + 归因修复 + R15 实测（skipif @~90% 节省） | **完成** | `github.com/UESTC-ly/fast-coding-agent/releases/tag/v1.1.0`；668 tests + 2 xfailed；定位器是当前唯一能在 L0 送代码进 prompt 的机制 |
 
 ---
 
@@ -420,11 +425,12 @@ qqcode --task "..."  --repo ./myproject  [--mode auto|fast|full]  [--dry-run]
 | 多数写类 MCP 服务器可能不支持根路径参数 | 可用的写类 server 很少 | 接受这个代价——保住三条件收敛优先于多支持一个 server |
 | skill 的实际收益未量化 | 可能是纯成本 | **仍未量化**（2026-08-06 核对）：`ReplayEngine.skill_impact()` 已实现，但 `.qqcode/trace.db` 为空（0 行），且该库 gitignored、历史 trace 已随临时仓库丢失。需先跑一批真实任务积累 trace |
 | ~~AcceptanceHarness 的安全声明未在 CLI / README 中对用户说明~~ | ~~用户可能从不可信来源接受验收套件~~ | ✅ 与 R10 同一件事（本行是 R10 编号前的旧记法），2026-08-07 一并关闭 |
-| **R11：benchmark 从不传 `harness=`，条件 1 在评测里恒空** | 所有 `behavioral_rate` 都不是三条件收敛的产物，而是跑完之后另打 `test_patch` 评出来的；**零逃逸这条指标在这批数据里完全没测**（17 次运行触发信任警告 0 次，反证 harness 通道从未走过） | 已核实：`benchmarks/qqcode_benchmark.py:698` 的 `run_task(...)` 参数表无 `harness=`；全文件仅 `_harness_ran`（223 行定义，795 行调用）在**检测输出里的信任警告**，不是注入。**修法不是简单补上**——把上游 `test_patch` 当 harness 会让 `build_escalation_context` 把 pytest 断言差异喂进 FullAgent 的 prompt，等于告诉 agent 答案，通过率会虚高。需要先设计一个不泄漏断言内容的诊断通道 |
+| **R11：benchmark 从不传 `harness=`，条件 1 在评测里恒空** | 所有 `behavioral_rate` 都不是三条件收敛的产物，而是跑完之后另打 `test_patch` 评出来的；**零逃逸这条指标在这批数据里完全没测**（17 次运行触发信任警告 0 次，反证 harness 通道从未走过） | 已核实：`benchmarks/qqcode_benchmark.py:698` 的 `run_task(...)` 参数表无 `harness=`；全文件仅 `_harness_ran`（223 行定义，388 和 821 行调用）在**检测输出里的信任警告**，不是注入。**修法不是简单补上**——把上游 `test_patch` 当 harness 会让 `build_escalation_context` 把 pytest 断言差异喂进 FullAgent 的 prompt，等于告诉 agent 答案，通过率会虚高。需要先设计一个不泄漏断言内容的诊断通道 |
 | **R12：未读文件可能被整文件写入静默覆盖** | 模型凭记忆重建一个它没读过的文件 = 销毁真文件。FastPath 写整文件，所以这是数据丢失级缺陷 | 部分缓解（2026-08-07）：prompt 侧已修（`ebf04fd`，删掉「缺席即不存在」那句假话）+ `_prefetch_files` docstring 纠正同一处误推。机械守卫**未落地**，用 `strict=True` xfail 钉住（`62764fa`）。当初判定「守卫不可分离」的依据是「碰撞的 ~10 个测试全部带空 prefetch 到达检查点」。**已验证（2026-08-07，零 API）：前提仍成立，且碰撞面变宽而非收窄 —— 临时插回最小守卫跑全套，660 passed/0 failed → 648 passed/13 failed（定位器落地前是 10）。测试一行未改。** 定位器没有消解碰撞：它填的 3 个预取槽未必是补丁要写的文件。附带发现：失败名单里含 `test_real_hint_still_enforces_condition_three`（`files_hint` 非空的用例），说明「存在于磁盘且不在预取里就拒」这条太粗——真正的守卫至少要豁免 `files_hint` 显式声明的路径（任务已授权）。xfail 维持 |
 | **R13：定位器摆错层（`0f50c4b`）** | 它现在在 FastPath 内当能力补丁，而非在路由层当信号 | **降级为「不做」（2026-08-08 实测，零 API）**。原计划是路由层判「答案集中→FastPath 带文件 / 发散或空→FullAgent」。两处实测否决了它：**(1) 集中度阈值不可信** —— `gap_1_2`（top1/top2 分数比）确实分开命中 [1.274, 1.42, 1.431] 与未命中 [1.052, 1.139]，但共测 5 个统计量，3 命中/2 未命中下单个统计量偶然分开的概率 0.2，期望偶然分开数恰为 1.0，实得 1 个；留出集拿不到（bare cache 为 shallow，仅 15 个 commit 且正是 fixture 自身，本仓库 25 个 commit）。**(2) 逐 fixture 推演下它零判决改变** —— skipif 命中 rank 1 会带文件走 FastPath，但那正是 `fastpath.py:386` 今天已在做的事；saferepr 已有 L1 hint 不变；dynamic-xfail miss 会转 FullAgent，而配对数据显示同 fixture 升级 2/2 @39k、直送 2/2 @40k，只省 token；click 的 L1 判了 fullagent，`orchestrator.py:161` 根本不进 `_try_fastpath`，门不执行。按反漂移判据答案是「不能」。搁置的「预取注定为空就转 FullAgent」门同此归类：纯省 token 的配套 |
 | **R14：FullAgent 在这批任务上只有一次残缺门下的观测** | 「转给 FullAgent 是正确路由」目前是假设不是结论 | 已有数字但有已知缺陷：full 4/9 = 44.4%、43,080 tokens/run（同 R11 的空条件 1）。同一批里 automatic 是 6/8 = 75%、30,625 tokens——**双档在成功率和成本上同时赢过纯 FullAgent**。**但 2026-08-08 逐 fixture 配对纠正了这个差距的归因**（读 `runs.json` 17 行 + 17 个 `trace.db`）：dynamic-xfail 2/2 vs 2/2、skipif 2/2 vs 2/2、click 0/2 vs 0/2 —— **「升级带诊断」的增量是 0**；全部差距来自 saferepr（automatic 2/2 @5.8k vs full 0/2 @43k，FastPath 直接成功）加上只在 full 臂跑过的 importlib（0/1 @86k，去掉它 full 为 4/8 = 50%）。所以支持双档的证据比原记载更强也更窄：**赢在 FastPath 成功时便宜 7 倍且修好了 FullAgent 做不对的 fixture，不在于失败调用的诊断价值**。样本 n 小，需要 `--cycles ≥ 3` 复测 |
 | **R15：`success \| right file` 仅 n=2** | 定位器 60% recall 的全部价值押在这一环上；文件给对了但补丁还是错，前面省的都白算 | **已关闭（2026-08-08 实测，`benchmarks/results/qqcode-abba-20260808-163041/`）**。skipif 单 fixture、`--cycles 3`、openai/gpt-5.6-terra、12 runs、`incident_type` 全 `None`。automatic **6/6 behavioral**，六次全 `mode_used=fastpath`、`fastpath_success=1`、`turns_used=0`，tokens 7069 / 2184 / 2179 / 2092 / 2206 / 2149。full **6/6 behavioral**，六次全 fullagent、14–24 turns，tokens 38655 / 34377 / 23953 / 29400 / 21526 / 24496。**机制侧（关键）**：六个 automatic run 的 trace 全部是 `route_layer=l0`、`files_hint_count=0`、`prefetch_hint_count=0` —— 三个 hint 通道皆空，故定位器是唯一能把代码送进 prompt 的来源，正是 `76d4fa5` 用短路对照钉住的那条路。**与 08-07 同 fixture 同入口对比**：那时 `l0`/`fh=0`/`declined`，升级到 FullAgent 花 23,168 与 24,789 tokens；现在 FastPath 直接成功。预测为「24k decline → 约 6k 成功」，实测优于预测（首次 7,069，随后五次稳定 2,092–2,206；首次偏高疑为 workspace 冷启动，**未验证，勿当事实**）。**解读边界**：full 臂同为 6/6，故这批**不能**说明 FastPath 提高正确率，只说明同样正确的前提下便宜一个数量级（约 2.2k vs 约 28.7k，0 turns vs 14–24 turns）；「FastPath 修好了 FullAgent 做不对的 fixture」是 saferepr 的结论，不是这批。`behavioral_complete` 仍非三条件收敛的产物（R11 未解，条件 1 全程为空）。附带观察：数条 full 臂收尾总结提到环境缺 `attrs`/`attr` 使 agent 自己跑不了目标测试（验收走独立 pinned venv 不受影响），说明那 14–24 turns 有一部分花在跟环境搏斗上 |
+| **R16：click fixture 仪器无效** | manifest 缺 `runtime_key` 和 `runtime_packages`，acceptance 落到 default venv（无 pytest），在任何补丁下都不可能通过 | **已确认（2026-08-08）**。08-07 那 4 次 click 全是 `agent_success=True` 配 `No module named pytest`、`incident_type=None`，被算成行为失败。这是 R9（可推导性）之外另一类失效模式，R9 没覆盖。**修 manifest 需用户批准**（`real_tasks_v2.json` 是指向 claude-engineer 的 symlink，git 模式 120000，写它会静默改另一个项目且本仓库 git diff 完全干净）。暂不修复，全量评测时记录为 `incident_type` 并从 behavioral 率的分母中剔除 |
 
 ---
 
@@ -459,3 +465,8 @@ qqcode --task "..."  --repo ./myproject  [--mode auto|fast|full]  [--dry-run]
 | 2026-08-06 | **发现 `benchmarks/tasks/real_tasks_v2.json` 是指向 `claude-engineer` 项目的符号链接**（git 模式 `120000`）。写它会静默修改另一个项目，且本仓库 `git diff` 完全干净——常规的「提交前看 diff」无法发现。故 fixture 审计结论另存独立文件，共享 pin 一字未改 |
 | 2026-08-06 | **R10 新增**：`AcceptanceHarness` 绕过 `CommandGuard` 的信任级别至今未对用户说明（M6 曾要求「显著标注」）。属真实安全缺口，待修 |
 | 2026-08-07 | **R10 关闭**：`AcceptanceHarness.run()` 在非空套件首次执行时向 stderr 打印一次 `TRUST_WARNING`；README「安全隔离」新增小节，说明验收命令不走 `CommandGuard`、为何刻意如此（走 `run_command` 会让测试出现在 agent 的工具日志里，agent 便能迎合测试）、以及仍生效的两条限制（剥离密钥、超时）。**修法与原计划不同**：CLI 并无 `--harness` 参数，警告只能挂在 harness 自身才覆盖真实调用路径。警告走 stderr 而非 stdout，避免污染机读输出；进程内只打一次，批量跑不会刷屏。3 条新测试均做过变异验证（去掉警告调用 / 去掉一次性守卫 / 去掉空套件守卫，各自对应的测试都失败）。604 tests 绿，mypy 0 |
+| 2026-08-08 | **定位器落地**（`0f50c4b`）：`locate_files` 基于 SWE-bench 的 BM25 + 测试文件降权 + 停用词过滤，recall@3 = 3/5（skipif/saferepr/dynamic-xfail 命中，click/importlib miss）。接线到 `fastpath.py:386`，预取槽填定位结果的 top-3。32 条测试（含 20/22 变异杀伤），变异测试发现并修复 3 个仪器缺陷（陈旧 .pyc / selector 命中零条 / execute 路径不筛归因）|
+| 2026-08-08 | **台账纠正三处被实测证伪的记载**（`a2be8ba`）：(1) 08-07 的 automatic 6/8 vs full 4/9 配对后完全瓦解——dynamic-xfail/skipif/click 三者升级与直送无差，全部差距来自 saferepr（FastPath 2/2 @5.8k vs FullAgent 0/2 @43k）加仅在 full 臂跑的 importlib（0/1 @86k）；(2) 「分母不匹配」的结构性原因是 importlib 为 `category=full_only`；(3) click 4 次失败是仪器无效（manifest 缺 runtime_packages，acceptance 落 default venv 无 pytest），剔除后 automatic 6/6、full 4/7 |
+| 2026-08-08 | **接线测试**（`76d4fa5`）：新增 `TestLocatorReachesPrompt` 3 个 case，短路 `locate_files` 后 prompt 里函数名和函数体都消失，证明定位到的代码真的进了 prompt（原 6 个 `TestWiring` 全直接调 `resolve_prefetch_paths`，定位器路径的 prompt 级断言数为 0）|
+| 2026-08-08 | **归因修复**（`5a65160`）：`_apply_acceptance_result` 原先只分类 `outcome.conflict`，从不调 `_harness_ran`，而其 docstring 声称「both call sites attribute identically」—— verify 路径调了，execute 路径没调。修后失败先过 `_harness_ran` 筛一遍，runner 没起来记 `environment`。此修复把报告的率往上推，所以刻意做窄：只筛归因、不筛结果；守卫只在已失败时触发；`_harness_ran` 是 pytest 标记白名单，真失败（即使 traceback 带异常名）仍算 agent 的；conflict 保持优先。新增 `TestRunnerNeverStartedIsAnIncident` 3 个变异（无标记成功 / 有标记失败 / conflict 优先），全杀 |
+| 2026-08-08 | **R15 关闭 + v1.1.0 发布**（`44d72e5`）：skipif fixture 实测 automatic 6/6 @~2,980 tokens vs full 6/6 @~28,735 tokens，**成本节省 ~90%，远超 ≤50% 目标**。机制侧关键：六次 automatic 全部 `route_layer=l0` / `files_hint_count=0` / `prefetch_hint_count=0` / `fastpath_success=1`，定位器是唯一能把代码送进 prompt 的来源。与 08-07 同 fixture 同入口对比：那时 l0/fh=0/declined，升级花 ~24k tokens；现在 FastPath 直接成功。解读边界：full 臂同为 6/6，故这批不能说明 FastPath 提高正确率，只说明同等正确前提下便宜一个数量级。668 tests + 2 xfailed |

@@ -165,6 +165,62 @@ class TestTraceStore:
         assert got.fastpath_success is False
         assert got.final_success is True
 
+    def test_model_calls_round_trip(self, tmp_path: Path) -> None:
+        store = TraceStore(tmp_path / ".qqcode/trace.db")
+        r = TraceRecord.from_task("fix a bug")
+        r.model_calls = 7
+        r.retried_calls = 2
+        store.write(r)
+        got = store.all()[0]
+        store.close()
+        assert got.model_calls == 7
+        assert got.retried_calls == 2
+
+    def test_model_calls_default_zero(self, tmp_path: Path) -> None:
+        store = TraceStore(tmp_path / ".qqcode/trace.db")
+        store.write(TraceRecord.from_task("no calls set"))
+        got = store.all()[0]
+        store.close()
+        assert got.model_calls == 0
+        assert got.retried_calls == 0
+
+    def test_database_without_model_calls_column_is_still_readable(
+        self, tmp_path: Path
+    ) -> None:
+        """Existing trace databases predate model_calls / retried_calls.
+        The migration in _connect must add both columns so old writes remain
+        readable and new writes don't crash."""
+        import sqlite3 as _sqlite3
+
+        from qqcode.memory.trace import _CREATE_TABLE
+
+        db = tmp_path / ".qqcode/trace.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+
+        legacy = _CREATE_TABLE.replace(
+            "    model_calls INTEGER NOT NULL DEFAULT 0,\n", ""
+        ).replace(
+            "    retried_calls INTEGER NOT NULL DEFAULT 0,\n", ""
+        )
+        assert "model_calls" not in legacy, "legacy schema still has model_calls"
+        assert "retried_calls" not in legacy, "legacy schema still has retried_calls"
+
+        conn = _sqlite3.connect(db)
+        conn.execute(legacy)
+        conn.commit()
+        conn.close()
+
+        store = TraceStore(db)
+        r = TraceRecord.from_task("written after migration")
+        r.model_calls = 3
+        store.write(r)
+        records = store.all()
+        store.close()
+
+        assert len(records) == 1
+        assert records[0].model_calls == 3
+        assert records[0].retried_calls == 0
+
 
 # --- route_offline ------------------------------------------------------------
 

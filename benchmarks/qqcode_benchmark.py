@@ -126,6 +126,9 @@ class RunRecord:
     acceptance_output: str       # truncated stdout+stderr
     # Errors
     error: str | None = None
+    # Provider call counts from CostLedger (0 when ledger not available).
+    model_calls: int = 0
+    retried_calls: int = 0
     # Why FastPath escalated, straight from the trace DB ("" when it succeeded
     # or was never attempted).
     fastpath_reason: str = ""
@@ -765,7 +768,8 @@ def _run_one(
         agent_success=False, mode_used="", finish_reason="",
         fastpath_attempted=False, fastpath_success=False,
         turns_used=0, tokens_total=0, tokens_routing=0,
-        tokens_fastpath=0, tokens_fullagent=0, duration_ms=0.0,
+        tokens_fastpath=0, tokens_fullagent=0, model_calls=0, retried_calls=0,
+        duration_ms=0.0,
         behavioral_complete=False, acceptance_output="",
     )
 
@@ -866,6 +870,8 @@ def _run_one(
     base.tokens_routing = by_phase.get("routing", 0)
     base.tokens_fastpath = by_phase.get("fastpath", 0)
     base.tokens_fullagent = by_phase.get("fullagent", 0)
+    base.model_calls = s.get("calls", 0)
+    base.retried_calls = s.get("retried_calls", 0)
     base.duration_ms = duration_ms
 
     # FastPath tracking from trace DB (if available)
@@ -1015,6 +1021,7 @@ def _build_report(
                 "behavioral_rate": _rate(clean_auto, "behavioral_complete"),
                 "avg_tokens": _mean(clean_auto, "tokens_total"),
                 "avg_turns": _mean(clean_auto, "turns_used"),
+                "avg_model_calls": _mean(clean_auto, "model_calls"),
                 "avg_duration_ms": _mean(clean_auto, "duration_ms"),
             },
             "full": {
@@ -1024,6 +1031,7 @@ def _build_report(
                 "behavioral_rate": _rate(clean_full, "behavioral_complete"),
                 "avg_tokens": _mean(clean_full, "tokens_total"),
                 "avg_turns": _mean(clean_full, "turns_used"),
+                "avg_model_calls": _mean(clean_full, "model_calls"),
                 "avg_duration_ms": _mean(clean_full, "duration_ms"),
             },
         },
