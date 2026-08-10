@@ -1,17 +1,23 @@
 """QQCode CLI entry point.
 
 Usage:
-    qqcode --task "fix the parse_args docstring" --repo .
-    qqcode --task "..." --mode full --dry-run
-    qqcode --task "..." --provider openai --model gpt-5.6-luna
-    qqcode trace replay --repo .
+    qqcodecli --task "fix the parse_args docstring" --repo .
+    qqcodecli --task "..." --mode full --dry-run
+    qqcodecli --task "..." --provider openai --model gpt-5.6-luna
+    qqcodecli trace replay --repo .
+
+`--repo` defaults to the current directory, so `cd` into a project and run it
+bare. That relies on the global config fallback: a directory with no `.env` of
+its own resolves credentials from `~/.config/qqcode/env`.
 
 There is no `run` subcommand: typer promotes a single registered command to the
-app's default, so the options attach directly to `qqcode`.
+app's default, so the options attach directly to `qqcodecli`.
 """
 
 from __future__ import annotations
 
+import os
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated
@@ -26,10 +32,16 @@ from qqcode.memory.session import SessionRecord, SessionStore
 from qqcode.memory.trace import TraceStore
 from qqcode.orchestrator import RunResult, run_task
 
-app = typer.Typer(name="qqcode", help="Coding agent with intelligent routing.")
+app = typer.Typer(name="qqcodecli", help="Coding agent with intelligent routing.")
 trace_app = typer.Typer(name="trace", help="Routing trace and calibration commands.")
 app.add_typer(trace_app, name="trace")
 console = Console()
+
+# Captured before anything can load a .env. `Config._load_dotenv` writes into
+# `os.environ`, after which a shell variable and a file value are
+# indistinguishable — and they have different precedence, so the splash panel
+# needs to tell them apart to report an origin honestly.
+SHELL_ENV: dict[str, str] = dict(os.environ)
 
 
 @app.callback(invoke_without_command=True)
@@ -73,6 +85,20 @@ def run(
 
     if chat:
         from qqcode.repl import run_repl
+        from qqcode.splash import show_splash
+
+        # Only in conversational mode. A one-shot `--task` run is scriptable, and
+        # a prompt there would block a pipeline waiting for a keystroke.
+        # Explicit --provider/--model win, so the menu is pointless then.
+        if not provider and not model:
+            changed = show_splash(
+                console,
+                shell_env=SHELL_ENV,
+                repo=repo,
+                interactive=sys.stdin.isatty(),
+            )
+            if changed is not None:
+                config = changed
 
         store = TraceStore.for_repo(repo)
         sessions = SessionStore.for_repo(repo)
