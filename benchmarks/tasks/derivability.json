@@ -74,6 +74,34 @@
       "verdict": "not_derivable",
       "note": "The issue asks for a path that remains relative to the original invocation directory, while the hidden assertion requires the absolute path str(p). Both can be correct editor-resolvable fixes, so the hidden literal does not follow from the statement. The fixture itself passed two-sided preflight."
     },
+    "pytest-safe-tmp-user-name-repaired-v1": {
+      "verdict": "derivable",
+      "note": "The repaired hidden test asserts only that an invalid user name still yields a usable base temporary directory. It no longer requires the reference patch's literal pytest-of-unknown fallback, so sanitisation and generic fallback implementations can both pass."
+    },
+    "pytest-excinfo-str-repr-repaired-v1": {
+      "verdict": "derivable",
+      "note": "The repaired statement requires str(ExceptionInfo) to match repr(ExceptionInfo), and the hidden assertion compares those two values directly without a traceback-length magic number."
+    },
+    "pytest-xfail-skip-mark-location-repaired-v1": {
+      "verdict": "derivable",
+      "note": "The repaired statement and hidden test both require -rs to report the skipped test file under normal and --runxfail modes. The line number is wildcarded, so the assertion checks location semantics rather than one generated literal."
+    },
+    "pytest-junitxml-hostname-timestamp-repaired-v1": {
+      "verdict": "derivable",
+      "note": "Acceptance runs only the two hidden tests for hostname and timestamp on the top-level testsuite element; unrelated JUnit XML tests no longer affect the result."
+    },
+    "pytest-fixture-scope-display-repaired-v1": {
+      "verdict": "derivable",
+      "note": "Acceptance runs only the normal and verbose fixture-display tests. Their session-scope label and preserved default fixture display follow directly from the repaired statement."
+    },
+    "pytest-module-skip-message-repaired-v1": {
+      "verdict": "derivable",
+      "note": "The repaired statement names the real allow_module_level option and requires the module-skip explanation. Acceptance is narrowed to the single collection-error message test."
+    },
+    "pytest-changed-cwd-failure-path-repaired-v1": {
+      "verdict": "derivable",
+      "note": "The repaired hidden test accepts either an absolute path or a path relative to the original invocation directory and rejects paths relative to the fixture-changed directory, matching the visible semantic contract."
+    },
     "django-formset-nonform-css-class": {
       "verdict": "derivable",
       "note": "The hidden assertions require ErrorList rendering with the nonform CSS class for max/min validation, custom clean errors, and admin formsets. Those are the exact branches named by the statement. Two-sided preflight passed."

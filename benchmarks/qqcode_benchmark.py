@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -55,7 +56,7 @@ from qqcode.orchestrator import Mode, RunResult, run_task  # noqa: E402
 TASKS_DIR = Path(__file__).parent / "tasks"
 SHARED_TASKS_PATH = TASKS_DIR / "real_tasks_v2.json"
 EXPANDED_TASKS_PATH = TASKS_DIR / "real_tasks_expansion_v1.json"
-TASKS_PATH = TASKS_DIR / "qqcode_suite_v3.json"
+TASKS_PATH = TASKS_DIR / "qqcode_suite_v4.json"
 
 # Derivability audit. Kept in its own file because SHARED_TASKS_PATH is a symlink to
 # another project's shared fixture definition — annotating it there would
@@ -74,6 +75,61 @@ MEASURABLE_VERDICT = "derivable"
 RUNTIME_OVERRIDE_FIELDS = frozenset(
     {"runtime_key", "runtime_python", "runtime_packages", "runtime_environment"}
 )
+TASK_REPLACEMENT_FIELDS = frozenset(
+    {
+        "source_task_id",
+        "id",
+        "source_statement",
+        "acceptance_command",
+        "fixture_overrides",
+    }
+)
+LOCAL_TEST_PATCH_FIELDS = frozenset(
+    {"test_patch_file", "test_patch_sha256", "upstream_test_patch_sha256"}
+)
+
+
+def _resolve_local_test_patches(
+    tasks: list[dict[str, Any]],
+    *,
+    origins: dict[str, Path],
+    inputs: list[Path],
+) -> None:
+    """Resolve local hidden-test patches and freeze them as benchmark inputs."""
+    for task in tasks:
+        fixture = task.get("fixture")
+        if not isinstance(fixture, dict) or "test_patch_file" not in fixture:
+            continue
+        task_id = task["id"]
+        raw_path = fixture["test_patch_file"]
+        if not isinstance(raw_path, str) or not raw_path:
+            raise ValueError(f"{task_id}: test_patch_file must be a relative path")
+        relative = Path(raw_path)
+        if relative.is_absolute():
+            raise ValueError(f"{task_id}: test_patch_file must be a relative path")
+        origin = origins[task_id]
+        root = origin.parent.resolve()
+        unresolved_patch = root / relative
+        if unresolved_patch.is_symlink():
+            raise ValueError(f"{task_id}: test_patch_file must not be a symlink")
+        patch_path = unresolved_patch.resolve()
+        try:
+            patch_path.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(
+                f"{task_id}: test_patch_file escapes manifest directory"
+            ) from exc
+        if not patch_path.is_file():
+            raise ValueError(f"{task_id}: local test patch not found: {relative}")
+        if not fixture.get("upstream_test_patch_sha256"):
+            raise ValueError(
+                f"{task_id}: local test patch requires upstream_test_patch_sha256"
+            )
+        if not fixture.get("test_patch_sha256"):
+            raise ValueError(f"{task_id}: local test patch requires test_patch_sha256")
+        fixture["test_patch_file"] = str(patch_path)
+        if patch_path not in inputs:
+            inputs.append(patch_path)
 
 
 def _load_task_bundle(path: Path) -> tuple[list[dict[str, Any]], list[Path]]:
@@ -81,7 +137,13 @@ def _load_task_bundle(path: Path) -> tuple[list[dict[str, Any]], list[Path]]:
     manifest = path.absolute()
     data = json.loads(manifest.read_text())
     if "tasks" in data:
-        return list(data["tasks"]), [manifest]
+        direct_tasks = list(data["tasks"])
+        direct_inputs = [manifest]
+        direct_origins = {task["id"]: manifest for task in direct_tasks}
+        _resolve_local_test_patches(
+            direct_tasks, origins=direct_origins, inputs=direct_inputs
+        )
+        return direct_tasks, direct_inputs
 
     includes = data.get("task_files")
     if not isinstance(includes, list) or not includes:
@@ -89,12 +151,15 @@ def _load_task_bundle(path: Path) -> tuple[list[dict[str, Any]], list[Path]]:
 
     tasks: list[dict[str, Any]] = []
     inputs = [manifest]
+    origins: dict[str, Path] = {}
     for include in includes:
         child = (manifest.parent / str(include)).absolute()
         child_data = json.loads(child.read_text())
         if "task_files" in child_data:
             raise ValueError(f"{child}: nested task suites are not supported")
-        tasks.extend(child_data.get("tasks", []))
+        child_tasks = child_data.get("tasks", [])
+        tasks.extend(child_tasks)
+        origins.update({task["id"]: child for task in child_tasks})
         inputs.append(child)
 
     ids = [task["id"] for task in tasks]
@@ -121,6 +186,71 @@ def _load_task_bundle(path: Path) -> tuple[list[dict[str, Any]], list[Path]]:
         if not isinstance(fixture, dict):
             raise ValueError(f"{task_id}: runtime override requires fixture metadata")
         fixture.update(override)
+
+    replacements = data.get("task_replacements", [])
+    if not isinstance(replacements, list):
+        raise ValueError(f"{manifest}: task_replacements must be a list")
+    replaced_sources: set[str] = set()
+    for replacement in replacements:
+        if not isinstance(replacement, dict):
+            raise ValueError("task replacement must be an object")
+        unsupported = sorted(set(replacement) - TASK_REPLACEMENT_FIELDS)
+        if unsupported:
+            raise ValueError(
+                f"unsupported task replacement fields: {unsupported}"
+            )
+        source_id = replacement.get("source_task_id")
+        replacement_id = replacement.get("id")
+        if not isinstance(source_id, str) or source_id not in by_id:
+            raise ValueError(f"unknown replacement source task id: {source_id!r}")
+        if source_id in replaced_sources:
+            raise ValueError(f"task already replaced: {source_id}")
+        if not isinstance(replacement_id, str) or not replacement_id:
+            raise ValueError(f"{source_id}: replacement id must be non-empty")
+        if replacement_id == source_id or replacement_id in by_id:
+            raise ValueError(f"duplicate replacement task id: {replacement_id}")
+
+        repaired = copy.deepcopy(by_id[source_id])
+        repaired["id"] = replacement_id
+        if "source_statement" in replacement:
+            statement = replacement["source_statement"]
+            if not isinstance(statement, str) or not statement.strip():
+                raise ValueError(f"{replacement_id}: source_statement must be non-empty")
+            repaired["source_statement"] = statement
+        if "acceptance_command" in replacement:
+            command = replacement["acceptance_command"]
+            if not isinstance(command, list) or not command:
+                raise ValueError(f"{replacement_id}: acceptance_command must be non-empty")
+            repaired["acceptance_command"] = command
+
+        fixture_overrides = replacement.get("fixture_overrides", {})
+        if not isinstance(fixture_overrides, dict):
+            raise ValueError(f"{replacement_id}: fixture_overrides must be an object")
+        unsupported_fixture = sorted(
+            set(fixture_overrides) - LOCAL_TEST_PATCH_FIELDS
+        )
+        if unsupported_fixture:
+            raise ValueError(
+                f"{replacement_id}: unsupported fixture replacement fields: "
+                f"{unsupported_fixture}"
+            )
+        fixture = repaired.get("fixture")
+        if fixture_overrides:
+            if not isinstance(fixture, dict):
+                raise ValueError(
+                    f"{replacement_id}: fixture overrides require metadata"
+                )
+            fixture.update(fixture_overrides)
+
+        index = next(i for i, task in enumerate(tasks) if task["id"] == source_id)
+        tasks[index] = repaired
+        del by_id[source_id]
+        by_id[replacement_id] = repaired
+        origins.pop(source_id)
+        origins[replacement_id] = manifest
+        replaced_sources.add(source_id)
+
+    _resolve_local_test_patches(tasks, origins=origins, inputs=inputs)
     return tasks, inputs
 
 
@@ -653,13 +783,26 @@ def _fetch_swebench(task: dict[str, Any]) -> FixtureMaterial:
     row = rows[0]["row"]
 
     source_patch = row.get("patch", "")
-    test_patch = row.get("test_patch", "")
+    upstream_test_patch = row.get("test_patch", "")
     problem_statement = row.get("problem_statement", "")
 
     if _sha256(source_patch) != fx.get("source_patch_sha256", ""):
         raise RuntimeError(f"{task['id']}: source patch digest mismatch")
-    if _sha256(test_patch) != fx.get("test_patch_sha256", ""):
-        raise RuntimeError(f"{task['id']}: test patch digest mismatch")
+    local_patch_file = fx.get("test_patch_file")
+    if local_patch_file:
+        if _sha256(upstream_test_patch) != fx.get(
+            "upstream_test_patch_sha256", ""
+        ):
+            raise RuntimeError(
+                f"{task['id']}: upstream test patch digest mismatch"
+            )
+        test_patch = Path(str(local_patch_file)).read_text()
+        if _sha256(test_patch) != fx.get("test_patch_sha256", ""):
+            raise RuntimeError(f"{task['id']}: local test patch digest mismatch")
+    else:
+        test_patch = upstream_test_patch
+        if _sha256(test_patch) != fx.get("test_patch_sha256", ""):
+            raise RuntimeError(f"{task['id']}: test patch digest mismatch")
 
     statement = fx.get("agent_statement") or task.get("source_statement") or problem_statement
     return FixtureMaterial(

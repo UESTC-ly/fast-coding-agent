@@ -14,6 +14,7 @@ that most needs to be visible was the one being silently scored as incapacity.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -120,6 +121,199 @@ class TestBenchmarkEntryPointReceipts:
         )
 
         with pytest.raises(ValueError, match="unsupported runtime override fields"):
+            bench._load_task_bundle(suite)
+
+    def test_composed_suite_replaces_task_without_mutating_shared_manifest(
+        self, tmp_path: Path
+    ) -> None:
+        base = tmp_path / "base.json"
+        base.write_text(
+            json.dumps(
+                {
+                    "tasks": [
+                        {
+                            "id": "base",
+                            "category": "simple",
+                            "source_statement": "ambiguous behavior",
+                            "acceptance_command": ["pytest", "whole_file.py"],
+                            "fixture": {
+                                "type": "swebench_lite",
+                                "runtime_key": "shared",
+                                "test_patch_sha256": "upstream-test-sha",
+                            },
+                        }
+                    ]
+                }
+            )
+        )
+        original = base.read_bytes()
+        local_patch = tmp_path / "semantic.patch"
+        local_patch.write_text("semantic acceptance\n")
+        suite = tmp_path / "suite.json"
+        suite.write_text(
+            json.dumps(
+                {
+                    "task_files": ["base.json"],
+                    "runtime_overrides": {
+                        "base": {"runtime_key": "local-runtime"}
+                    },
+                    "task_replacements": [
+                        {
+                            "source_task_id": "base",
+                            "id": "base-repaired-v1",
+                            "source_statement": "observable semantic behavior",
+                            "acceptance_command": ["pytest", "focused::test"],
+                            "fixture_overrides": {
+                                "test_patch_file": "semantic.patch",
+                                "upstream_test_patch_sha256": "upstream-test-sha",
+                                "test_patch_sha256": hashlib.sha256(
+                                    local_patch.read_bytes()
+                                ).hexdigest(),
+                            },
+                        }
+                    ],
+                }
+            )
+        )
+
+        tasks, inputs = bench._load_task_bundle(suite)
+
+        assert [task["id"] for task in tasks] == ["base-repaired-v1"]
+        task = tasks[0]
+        assert task["category"] == "simple"
+        assert task["source_statement"] == "observable semantic behavior"
+        assert task["acceptance_command"] == ["pytest", "focused::test"]
+        assert task["fixture"]["runtime_key"] == "local-runtime"
+        assert Path(task["fixture"]["test_patch_file"]) == local_patch.absolute()
+        assert inputs == [suite.absolute(), base.absolute(), local_patch.absolute()]
+        assert base.read_bytes() == original
+
+    def test_task_replacement_cannot_reclassify_difficulty(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "base.json").write_text(
+            '{"tasks": [{"id": "base", "category": "simple", "fixture": {}}]}'
+        )
+        suite = tmp_path / "suite.json"
+        suite.write_text(
+            json.dumps(
+                {
+                    "task_files": ["base.json"],
+                    "task_replacements": [
+                        {
+                            "source_task_id": "base",
+                            "id": "base-repaired-v1",
+                            "category": "full_only",
+                        }
+                    ],
+                }
+            )
+        )
+
+        with pytest.raises(ValueError, match="unsupported task replacement fields"):
+            bench._load_task_bundle(suite)
+
+    @pytest.mark.parametrize(
+        ("source_id", "replacement_id", "message"),
+        [
+            ("missing", "base-repaired-v1", "unknown replacement source task id"),
+            ("base", "other", "duplicate replacement task id"),
+        ],
+    )
+    def test_task_replacement_rejects_unknown_source_or_existing_id(
+        self,
+        tmp_path: Path,
+        source_id: str,
+        replacement_id: str,
+        message: str,
+    ) -> None:
+        (tmp_path / "base.json").write_text(
+            '{"tasks": [{"id": "base"}, {"id": "other"}]}'
+        )
+        suite = tmp_path / "suite.json"
+        suite.write_text(
+            json.dumps(
+                {
+                    "task_files": ["base.json"],
+                    "task_replacements": [
+                        {
+                            "source_task_id": source_id,
+                            "id": replacement_id,
+                        }
+                    ],
+                }
+            )
+        )
+
+        with pytest.raises(ValueError, match=message):
+            bench._load_task_bundle(suite)
+
+    def test_local_test_patch_cannot_escape_suite_directory(
+        self, tmp_path: Path
+    ) -> None:
+        suite_dir = tmp_path / "suite"
+        suite_dir.mkdir()
+        (suite_dir / "base.json").write_text(
+            '{"tasks": [{"id": "base", "category": "simple", "fixture": {}}]}'
+        )
+        outside_patch = tmp_path / "outside.patch"
+        outside_patch.write_text("outside\n")
+        suite = suite_dir / "suite.json"
+        suite.write_text(
+            json.dumps(
+                {
+                    "task_files": ["base.json"],
+                    "task_replacements": [
+                        {
+                            "source_task_id": "base",
+                            "id": "base-repaired-v1",
+                            "fixture_overrides": {
+                                "test_patch_file": "../outside.patch",
+                                "upstream_test_patch_sha256": "upstream",
+                                "test_patch_sha256": hashlib.sha256(
+                                    outside_patch.read_bytes()
+                                ).hexdigest(),
+                            },
+                        }
+                    ],
+                }
+            )
+        )
+
+        with pytest.raises(ValueError, match="escapes manifest directory"):
+            bench._load_task_bundle(suite)
+
+    def test_local_test_patch_cannot_be_a_symlink(self, tmp_path: Path) -> None:
+        patch = tmp_path / "semantic.patch"
+        patch.write_text("semantic\n")
+        link = tmp_path / "linked.patch"
+        link.symlink_to(patch.name)
+        (tmp_path / "base.json").write_text(
+            '{"tasks": [{"id": "base", "fixture": {}}]}'
+        )
+        suite = tmp_path / "suite.json"
+        suite.write_text(
+            json.dumps(
+                {
+                    "task_files": ["base.json"],
+                    "task_replacements": [
+                        {
+                            "source_task_id": "base",
+                            "id": "base-repaired-v1",
+                            "fixture_overrides": {
+                                "test_patch_file": link.name,
+                                "upstream_test_patch_sha256": "upstream",
+                                "test_patch_sha256": hashlib.sha256(
+                                    patch.read_bytes()
+                                ).hexdigest(),
+                            },
+                        }
+                    ],
+                }
+            )
+        )
+
+        with pytest.raises(ValueError, match="must not be a symlink"):
             bench._load_task_bundle(suite)
 
     def test_execute_requires_explicit_provider_and_model(self) -> None:
@@ -1007,6 +1201,140 @@ class TestUpstreamReferencePatch:
         assert "src/code.py" in material.source_patch
         assert "tests/test_code.py" not in material.source_patch
         assert "tests/test_code.py" in material.test_patch
+
+
+class TestLocalSWEbenchTestPatch:
+    class _Response:
+        def __init__(self, payload: dict[str, object]) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> TestLocalSWEbenchTestPatch._Response:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self._payload).encode()
+
+    def test_fetch_verifies_upstream_provenance_and_uses_local_semantic_patch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        source_patch = "source patch\n"
+        upstream_test_patch = "upstream literal assertion\n"
+        local_test_patch = "local semantic assertion\n"
+        patch_file = tmp_path / "semantic.patch"
+        patch_file.write_text(local_test_patch)
+        payload = {
+            "rows": [
+                {
+                    "row": {
+                        "patch": source_patch,
+                        "test_patch": upstream_test_patch,
+                        "problem_statement": "upstream statement",
+                    }
+                }
+            ]
+        }
+        monkeypatch.setattr(
+            bench.urllib.request,
+            "urlopen",
+            lambda *_args, **_kwargs: self._Response(payload),
+        )
+        task = {
+            "id": "semantic-task",
+            "source_statement": "semantic behavior",
+            "fixture": {
+                "dataset_id": "dataset",
+                "config": "default",
+                "split": "test",
+                "row_index": 1,
+                "revision": "pinned",
+                "source_patch_sha256": bench._sha256(source_patch),
+                "upstream_test_patch_sha256": bench._sha256(upstream_test_patch),
+                "test_patch_file": str(patch_file),
+                "test_patch_sha256": bench._sha256(local_test_patch),
+            },
+        }
+
+        material = bench._fetch_swebench(task)
+
+        assert material.source_patch == source_patch
+        assert material.test_patch == local_test_patch
+        assert material.agent_statement == "semantic behavior"
+
+    def test_fetch_rejects_drift_in_pinned_upstream_test_patch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        patch_file = tmp_path / "semantic.patch"
+        patch_file.write_text("local\n")
+        payload = {
+            "rows": [
+                {
+                    "row": {
+                        "patch": "source\n",
+                        "test_patch": "changed upstream\n",
+                    }
+                }
+            ]
+        }
+        monkeypatch.setattr(
+            bench.urllib.request,
+            "urlopen",
+            lambda *_args, **_kwargs: self._Response(payload),
+        )
+        task = {
+            "id": "semantic-task",
+            "source_statement": "semantic behavior",
+            "fixture": {
+                "dataset_id": "dataset",
+                "config": "default",
+                "split": "test",
+                "row_index": 1,
+                "revision": "pinned",
+                "source_patch_sha256": bench._sha256("source\n"),
+                "upstream_test_patch_sha256": bench._sha256("expected upstream\n"),
+                "test_patch_file": str(patch_file),
+                "test_patch_sha256": bench._sha256("local\n"),
+            },
+        }
+
+        with pytest.raises(RuntimeError, match="upstream test patch digest mismatch"):
+            bench._fetch_swebench(task)
+
+    def test_fetch_rejects_drift_in_local_test_patch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        patch_file = tmp_path / "semantic.patch"
+        patch_file.write_text("changed local\n")
+        payload = {
+            "rows": [
+                {"row": {"patch": "source\n", "test_patch": "upstream\n"}}
+            ]
+        }
+        monkeypatch.setattr(
+            bench.urllib.request,
+            "urlopen",
+            lambda *_args, **_kwargs: self._Response(payload),
+        )
+        task = {
+            "id": "semantic-task",
+            "source_statement": "semantic behavior",
+            "fixture": {
+                "dataset_id": "dataset",
+                "config": "default",
+                "split": "test",
+                "row_index": 1,
+                "revision": "pinned",
+                "source_patch_sha256": bench._sha256("source\n"),
+                "upstream_test_patch_sha256": bench._sha256("upstream\n"),
+                "test_patch_file": str(patch_file),
+                "test_patch_sha256": bench._sha256("expected local\n"),
+            },
+        }
+
+        with pytest.raises(RuntimeError, match="local test patch digest mismatch"):
+            bench._fetch_swebench(task)
 
 
 class TestTraceDiagnostics:

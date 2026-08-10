@@ -11,6 +11,7 @@ from benchmarks.qqcode_benchmark_audit import (
     build_plan,
     canonical_digest,
     capture_git_fingerprint,
+    file_receipt,
 )
 
 
@@ -91,6 +92,58 @@ def test_plan_freezes_schedule_configuration_and_input_hashes(tmp_path: Path) ->
         derivability.read_bytes()
     ).hexdigest()
     assert plan["argv"] == ["benchmarks/qqcode_benchmark.py", "--execute"]
+
+
+def test_local_test_patch_receipt_drift_invalidates_batch(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    tasks_file = tmp_path / "tasks.json"
+    tasks_file.write_text('{"tasks": [{"id": "alpha"}]}')
+    local_patch = tmp_path / "semantic.patch"
+    local_patch.write_text("semantic v1\n")
+    derivability = tmp_path / "derivability.json"
+    derivability.write_text('{"verdicts": {"alpha": {"verdict": "derivable"}}}')
+    plan = build_plan(
+        batch_id="batch-1",
+        execute=False,
+        config={"provider": "", "model": ""},
+        schedule=[
+            {
+                "task_id": "alpha",
+                "mode": "automatic",
+                "order": "preflight",
+                "cycle": 1,
+            }
+        ],
+        repo=repo,
+        task_files=[tasks_file, local_patch],
+        derivability_path=derivability,
+        argv=["benchmarks/qqcode_benchmark.py", "--verify-fixtures"],
+    )
+    local_patch.write_text("semantic v2\n")
+    payload = {
+        "plan_sha256": canonical_digest(plan),
+        "runs": [
+            {
+                "task_id": "alpha",
+                "mode": "automatic",
+                "order": "preflight",
+                "cycle": 1,
+                "incident_type": None,
+                "model_calls": 0,
+                "tokens_total": 0,
+            }
+        ],
+    }
+
+    audit = audit_receipts(
+        plan,
+        payload,
+        source_post=plan["source_pre"],
+        current_inputs=[file_receipt(tasks_file), file_receipt(local_patch)],
+        current_derivability=file_receipt(derivability),
+    )
+
+    assert {issue["kind"] for issue in audit["issues"]} == {"input_drift"}
 
 
 def _plan() -> dict[str, object]:

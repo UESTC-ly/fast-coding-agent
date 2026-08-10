@@ -1,0 +1,225 @@
+{
+  "schema_version": 1,
+  "suite_id": "qqcode-real-coding-v4",
+  "difficulty_rubric": {
+    "simple": "A bounded local behavior change with one primary invariant.",
+    "medium": "Several behavior branches or one subsystem-level semantic change.",
+    "full_only": "A cross-cutting or representation-level invariant whose correctness requires multi-case reasoning; FastPath is not evaluated."
+  },
+  "task_files": [
+    "real_tasks_v2.json",
+    "real_tasks_expansion_v1.json"
+  ],
+  "runtime_overrides": {
+    "flask-config-file-mode": {
+      "runtime_packages": [
+        "pytest==7.2.0",
+        "Werkzeug==2.2.3",
+        "Jinja2==3.1.2",
+        "itsdangerous==2.1.2",
+        "click==8.1.3",
+        "pluggy==1.0.0",
+        "iniconfig==1.1.1",
+        "packaging==21.3"
+      ]
+    },
+    "click-path-byteswarning": {
+      "runtime_key": "click-8.4-py313",
+      "runtime_python": "3.13",
+      "runtime_packages": [
+        "pytest==9.0.2"
+      ]
+    },
+    "pytest-assertion-rewrite-number-docstring": {
+      "runtime_packages": [
+        "pytest==6.2.5",
+        "attrs==21.4.0",
+        "iniconfig==1.1.1",
+        "more-itertools==8.14.0",
+        "packaging==21.3",
+        "pluggy==0.13.1",
+        "py==1.11.0",
+        "toml==0.10.2",
+        "setuptools==65.5.1",
+        "setuptools-scm==6.4.2",
+        "tomli==2.0.2",
+        "wheel==0.45.1",
+        "exceptiongroup==1.2.2"
+      ]
+    },
+    "pytest-excinfo-str-repr": {
+      "runtime_key": "python39-pytest-5.4-importlib-metadata",
+      "runtime_packages": [
+        "pytest==6.2.5",
+        "attrs==21.4.0",
+        "iniconfig==1.1.1",
+        "more-itertools==8.14.0",
+        "packaging==21.3",
+        "pluggy==0.13.1",
+        "py==1.11.0",
+        "toml==0.10.2",
+        "setuptools==65.5.1",
+        "setuptools-scm==6.4.2",
+        "tomli==2.0.2",
+        "wheel==0.45.1",
+        "atomicwrites==1.4.0",
+        "importlib-metadata==4.13.0",
+        "zipp==3.15.0",
+        "wcwidth==0.2.13",
+        "six==1.16.0"
+      ]
+    },
+    "pytest-junitxml-hostname-timestamp": {
+      "runtime_key": "python39-pytest-5.4-importlib-metadata",
+      "runtime_packages": [
+        "pytest==6.2.5",
+        "attrs==21.4.0",
+        "iniconfig==1.1.1",
+        "more-itertools==8.14.0",
+        "packaging==21.3",
+        "pluggy==0.13.1",
+        "py==1.11.0",
+        "toml==0.10.2",
+        "setuptools==65.5.1",
+        "setuptools-scm==6.4.2",
+        "tomli==2.0.2",
+        "wheel==0.45.1",
+        "atomicwrites==1.4.0",
+        "importlib-metadata==4.13.0",
+        "zipp==3.15.0",
+        "wcwidth==0.2.13",
+        "six==1.16.0"
+      ]
+    },
+    "pytest-fixture-scope-display": {
+      "runtime_key": "python39-pytest-5.4-importlib-metadata",
+      "runtime_packages": [
+        "pytest==6.2.5",
+        "attrs==21.4.0",
+        "iniconfig==1.1.1",
+        "more-itertools==8.14.0",
+        "packaging==21.3",
+        "pluggy==0.13.1",
+        "py==1.11.0",
+        "toml==0.10.2",
+        "setuptools==65.5.1",
+        "setuptools-scm==6.4.2",
+        "tomli==2.0.2",
+        "wheel==0.45.1",
+        "atomicwrites==1.4.0",
+        "importlib-metadata==4.13.0",
+        "zipp==3.15.0",
+        "wcwidth==0.2.13",
+        "six==1.16.0"
+      ]
+    }
+  },
+  "task_replacements": [
+    {
+      "source_task_id": "pytest-safe-tmp-user-name",
+      "id": "pytest-safe-tmp-user-name-repaired-v1",
+      "source_statement": "Ensure temporary-directory creation succeeds when getpass.getuser() returns a user name containing characters that are invalid in directory paths; the resulting base temporary directory must be usable.",
+      "acceptance_command": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q",
+        "testing/test_tmpdir.py::test_tmp_path_factory_handles_invalid_dir_characters"
+      ],
+      "fixture_overrides": {
+        "test_patch_file": "patches/pytest-safe-tmp-user-name-repaired-v1.patch",
+        "upstream_test_patch_sha256": "0164e4bc25dec4af25eac2025b51cfdc426b234640daaa7320e62bb255a8be5d",
+        "test_patch_sha256": "7b8e3fe62efb20cf538a5e896552ca6391268d40d88a9aef09e7289ad44fdb9c"
+      }
+    },
+    {
+      "source_task_id": "pytest-excinfo-str-repr",
+      "id": "pytest-excinfo-str-repr-repaired-v1",
+      "source_statement": "Make str() on pytest's ExceptionInfo wrapper return the same diagnostic representation as repr() on that wrapper.",
+      "acceptance_command": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q",
+        "testing/code/test_excinfo.py::test_excinfo_repr_str"
+      ],
+      "fixture_overrides": {
+        "test_patch_file": "patches/pytest-excinfo-str-repr-repaired-v1.patch",
+        "upstream_test_patch_sha256": "96a694cd889a4b1597e144bc9c0a127960111eab7621b805711b8ebe5ccad8f2",
+        "test_patch_sha256": "04ae064372560197c7a0f14528496a355ccd2cd8310a8a03c13c0d69fac0b8df"
+      }
+    },
+    {
+      "source_task_id": "pytest-xfail-skip-mark-location",
+      "id": "pytest-xfail-skip-mark-location-repaired-v1",
+      "source_statement": "With -rs, a pytest.mark.skip item must report its test-file source location both normally and with --runxfail; --runxfail must not move that location into pytest internals.",
+      "acceptance_command": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q",
+        "testing/test_skipping.py::TestXFail::test_xfail_run_with_skip_mark"
+      ],
+      "fixture_overrides": {
+        "test_patch_file": "patches/pytest-xfail-skip-mark-location-repaired-v1.patch",
+        "upstream_test_patch_sha256": "5e498d11d5bffa2d19f34627d2aa16ecadd805d313fc0fec5f197373d1df9937",
+        "test_patch_sha256": "94e6c23bdaa62c1aacbab031e61f55c25ccbdd65346fc92ae768d45ec7fb33ff"
+      }
+    },
+    {
+      "source_task_id": "pytest-junitxml-hostname-timestamp",
+      "id": "pytest-junitxml-hostname-timestamp-repaired-v1",
+      "source_statement": "Add hostname and an ISO-formatted session-start timestamp to the top-level testsuite element in JUnit XML reports.",
+      "acceptance_command": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q",
+        "testing/test_junitxml.py::TestPython::test_hostname_in_xml",
+        "testing/test_junitxml.py::TestPython::test_timestamp_in_xml"
+      ]
+    },
+    {
+      "source_task_id": "pytest-fixture-scope-display",
+      "id": "pytest-fixture-scope-display-repaired-v1",
+      "source_statement": "In pytest --fixtures output, label non-default fixture scopes such as session scope in normal and verbose modes while preserving the default function-scoped fixture display.",
+      "acceptance_command": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q",
+        "testing/python/fixtures.py::TestShowFixtures::test_show_fixtures",
+        "testing/python/fixtures.py::TestShowFixtures::test_show_fixtures_verbose"
+      ]
+    },
+    {
+      "source_task_id": "pytest-module-skip-message",
+      "id": "pytest-module-skip-message-repaired-v1",
+      "source_statement": "When pytest.skip() is called at module level without allow_module_level=True, make the collection error explain that the whole module would be skipped and how to opt in intentionally.",
+      "acceptance_command": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q",
+        "testing/test_skipping.py::test_module_level_skip_error"
+      ]
+    },
+    {
+      "source_task_id": "pytest-changed-cwd-failure-path",
+      "id": "pytest-changed-cwd-failure-path-repaired-v1",
+      "source_statement": "When a fixture changes the current working directory, keep failure paths resolvable from the original invocation directory: an original-directory-relative or absolute path is valid, but a path relative to the changed directory is not.",
+      "acceptance_command": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q",
+        "testing/test_nodes.py::test_failure_with_changed_cwd"
+      ],
+      "fixture_overrides": {
+        "test_patch_file": "patches/pytest-changed-cwd-failure-path-repaired-v1.patch",
+        "upstream_test_patch_sha256": "adc9066a2d467a6190edaf765b1843ed03011dacfd7bc48732cdfdf1e8d67760",
+        "test_patch_sha256": "1b49bf794b3abef8b31a6a08f9dcf3870f9c39e570747a9237fa29ec3de84b78"
+      }
+    }
+  ]
+}
