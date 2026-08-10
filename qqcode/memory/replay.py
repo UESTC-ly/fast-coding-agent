@@ -212,7 +212,10 @@ class ReplayEngine:
         for t in self.traces:
             decision = route_offline(t, thresholds)
             tokens = t.tokens_total or (
-                t.tokens_routing + t.tokens_fastpath + t.tokens_fullagent
+                t.tokens_routing
+                + t.tokens_fastpath
+                + t.tokens_fullagent
+                + t.tokens_subagent
             )
             total_tokens += tokens
 

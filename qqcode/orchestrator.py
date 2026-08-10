@@ -7,6 +7,7 @@ and wires the three-condition gate for Full Agent.
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -27,6 +28,7 @@ from qqcode.tools.builtins import default_registry
 from qqcode.workspace.worktree import Seed, WorktreeWorkspace
 
 Mode = Literal["auto", "fast", "full"]
+CandidateCallback = Callable[[Path], None]
 
 
 @dataclass
@@ -64,6 +66,7 @@ def run_task(
     seed: Seed = "head",
     history: str = "",
     on_event: EventCallback | None = None,
+    on_candidate: CandidateCallback | None = None,
 ) -> RunResult:
     """Run a task against a repository.
 
@@ -89,8 +92,30 @@ def run_task(
         seed: Whether each shadow starts from the last commit ("head", default)
             or the live working tree ("worktree"). Conversation needs
             "worktree" so turn N builds on turn N-1's uncommitted output.
+        on_candidate: Synchronous observer called with the terminal candidate
+            workspace before it is finalized or discarded. Full Agent attempts
+            are observed even when they stop without success, which lets an
+            external evaluator inspect their actual patch while the shadow
+            still exists. Observer time is excluded from persisted trace
+            duration.
     """
     t0 = time.monotonic()
+    observer_elapsed = 0.0
+
+    def observe_candidate(candidate: Path) -> None:
+        nonlocal observer_elapsed
+        started = time.monotonic()
+        try:
+            if on_candidate is not None:
+                on_candidate(candidate)
+        finally:
+            observer_elapsed += time.monotonic() - started
+
+    candidate_observer = observe_candidate if on_candidate is not None else None
+
+    def agent_elapsed() -> float:
+        return max(0.0, time.monotonic() - t0 - observer_elapsed)
+
     # An explicit --model beats the configured default: the flag is the more
     # specific signal, and benchmarking depends on being able to override.
     effective_model = model or config.default_model
@@ -119,9 +144,9 @@ def run_task(
             task, repo, client, ledger, skill_index, repo,
             harness=harness, dry_run=dry_run, max_turns=max_turns,
             escalation_context="", confirm=confirm, seed=seed,
-            history=history, on_event=on_event,
+            history=history, on_event=on_event, on_candidate=candidate_observer,
         )
-        _finalise_trace(record, result, ledger, time.monotonic() - t0, trace_store)
+        _finalise_trace(record, result, ledger, agent_elapsed(), trace_store)
         return result
 
     if mode == "fast":
@@ -131,16 +156,17 @@ def run_task(
         fp_result, esc = _try_fastpath(
             task, repo, client, skill_index, (), harness, dry_run, record,
             confirm=confirm, seed=seed, history=history,
+            on_candidate=candidate_observer,
         )
         if fp_result is not None:
-            _finalise_trace(record, fp_result, ledger, time.monotonic() - t0, trace_store)
+            _finalise_trace(record, fp_result, ledger, agent_elapsed(), trace_store)
             return fp_result
         blocked = RunResult(
             success=False, mode_used="fastpath", finish_reason="escalation_blocked",
             changed_files=frozenset(), reasoning="", ledger=ledger,
             error=f"FastPath failed and mode=fast prevents escalation. {esc[:300]}",
         )
-        _finalise_trace(record, blocked, ledger, time.monotonic() - t0, trace_store)
+        _finalise_trace(record, blocked, ledger, agent_elapsed(), trace_store)
         return blocked
 
     # auto: route → FastPath → (escalate) Full Agent
@@ -163,9 +189,10 @@ def run_task(
             task, repo, client, skill_index, routing.files_hint, harness, dry_run, record,
             confirm=confirm, seed=seed, history=history,
             prefetch_hint=routing.prefetch_hint,
+            on_candidate=candidate_observer,
         )
         if fp_result is not None:
-            _finalise_trace(record, fp_result, ledger, time.monotonic() - t0, trace_store)
+            _finalise_trace(record, fp_result, ledger, agent_elapsed(), trace_store)
             return fp_result
     else:
         esc = ""
@@ -174,9 +201,9 @@ def run_task(
         task, repo, client, ledger, skill_index, repo,
         harness=harness, dry_run=dry_run, max_turns=max_turns,
         escalation_context=esc, confirm=confirm, seed=seed,
-        history=history, on_event=on_event,
+        history=history, on_event=on_event, on_candidate=candidate_observer,
     )
-    _finalise_trace(record, result, ledger, time.monotonic() - t0, trace_store)
+    _finalise_trace(record, result, ledger, agent_elapsed(), trace_store)
     return result
 
 
@@ -228,6 +255,7 @@ def _try_fastpath(
     seed: Seed = "head",
     history: str = "",
     prefetch_hint: tuple[str, ...] = (),
+    on_candidate: CandidateCallback | None = None,
 ) -> tuple[RunResult | None, str]:
     """Attempt FastPath in a fresh shadow workspace.
 
@@ -256,6 +284,9 @@ def _try_fastpath(
 
         if not fp.success:
             return None, build_escalation_context(fp, task)
+
+        if on_candidate is not None:
+            on_candidate(workspace.root)
 
         if not _accepted_by_user(
             confirm,
@@ -303,6 +334,7 @@ def _finalise_trace(
     record.tokens_routing = by_phase.get("routing", 0)
     record.tokens_fastpath = by_phase.get("fastpath", 0)
     record.tokens_fullagent = by_phase.get("fullagent", 0)
+    record.tokens_subagent = by_phase.get("subagent", 0)
     record.tokens_total = s.get("automatic_total", 0)
     record.model_calls = s.get("calls", 0)
     record.retried_calls = s.get("retried_calls", 0)
@@ -325,6 +357,7 @@ def _run_fullagent(
     seed: Seed = "head",
     history: str = "",
     on_event: EventCallback | None = None,
+    on_candidate: CandidateCallback | None = None,
 ) -> RunResult:
     with WorktreeWorkspace(repo, use_git=True, seed=seed) as workspace:
         baseline = workspace.snapshot()
@@ -340,6 +373,9 @@ def _run_fullagent(
             on_event=on_event,
         )
         fa = execute_full_agent(inp, workspace, client)
+
+        if on_candidate is not None:
+            on_candidate(workspace.root)
 
         if not fa.success:
             return RunResult(

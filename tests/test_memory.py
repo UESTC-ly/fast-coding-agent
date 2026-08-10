@@ -184,6 +184,45 @@ class TestTraceStore:
         assert got.model_calls == 0
         assert got.retried_calls == 0
 
+    def test_subagent_tokens_round_trip(self, tmp_path: Path) -> None:
+        store = TraceStore(tmp_path / ".qqcode/trace.db")
+        record = TraceRecord.from_task("delegate repository mapping")
+        record.tokens_subagent = 12_345
+
+        store.write(record)
+        got = store.all()[0]
+        store.close()
+
+        assert got.tokens_subagent == 12_345
+
+    def test_database_without_subagent_tokens_column_is_migrated(
+        self, tmp_path: Path
+    ) -> None:
+        import sqlite3 as _sqlite3
+
+        from qqcode.memory.trace import _CREATE_TABLE
+
+        db = tmp_path / ".qqcode/trace.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        legacy = _CREATE_TABLE.replace(
+            "    tokens_subagent INTEGER NOT NULL DEFAULT 0,\n", ""
+        )
+        assert "tokens_subagent" not in legacy
+
+        conn = _sqlite3.connect(db)
+        conn.execute(legacy)
+        conn.commit()
+        conn.close()
+
+        store = TraceStore(db)
+        record = TraceRecord.from_task("written after subagent migration")
+        record.tokens_subagent = 987
+        store.write(record)
+        got = store.all()[0]
+        store.close()
+
+        assert got.tokens_subagent == 987
+
     def test_database_without_model_calls_column_is_still_readable(
         self, tmp_path: Path
     ) -> None:
@@ -326,6 +365,17 @@ class TestReplayEngine:
         rows = engine.calibrate_tau(tau_range=[0.70])
         assert rows[0].fp_routed == 0
         assert rows[0].fp_precision is None
+
+    def test_phase_fallback_includes_subagent_tokens(self) -> None:
+        trace = _fp_trace(tokens=0)
+        trace.tokens_routing = 100
+        trace.tokens_fastpath = 200
+        trace.tokens_fullagent = 300
+        trace.tokens_subagent = 400
+
+        row = ReplayEngine([trace]).calibrate_tau(tau_range=[0.70])[0]
+
+        assert row.mean_tokens_per_task == 1_000
 
     def test_indeterminate_traces_counted(self) -> None:
         t = _fa_trace(task_length=400, l0_reason="L0: Task length 400 exceeds FastPath budget")

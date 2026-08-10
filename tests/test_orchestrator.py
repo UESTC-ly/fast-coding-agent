@@ -121,7 +121,8 @@ def repo(tmp_path: Path) -> Path:
 
 def _run(repo: Path, script: list[Completion], mode: str = "auto",
          trace_store: TraceStore | None = None,
-         task: str = "test task") -> tuple[Any, FakeAdapter]:
+         task: str = "test task", *, max_turns: int = 30,
+         dry_run: bool = True, on_candidate: Any = None) -> tuple[Any, FakeAdapter]:
     from qqcode.config import Config, ProviderConfig
     from qqcode.orchestrator import run_task
 
@@ -131,7 +132,8 @@ def _run(repo: Path, script: list[Completion], mode: str = "auto",
     with patch("qqcode.orchestrator.build_client",
                return_value=(client, client._ledger)):  # noqa: SLF001
         result = run_task(task=task, repo=repo, config=config,
-                          mode=mode, dry_run=True, trace_store=trace_store)
+                          mode=mode, dry_run=dry_run, trace_store=trace_store,
+                          max_turns=max_turns, on_candidate=on_candidate)
     return result, adapter
 
 
@@ -199,6 +201,51 @@ class TestTryFastpath:
         assert record.fastpath_success is False
 
 
+def test_finalise_trace_records_subagent_tokens(tmp_path: Path) -> None:
+    from qqcode.orchestrator import RunResult, _finalise_trace
+
+    ledger = CostLedger()
+    ledger.add(Usage(input_tokens=700, output_tokens=300), "subagent")
+    record = TraceRecord.from_task("map the repository")
+    store = TraceStore(tmp_path / ".qqcode/trace.db")
+    result = RunResult(
+        success=True,
+        mode_used="fullagent",
+        finish_reason="explicit",
+        changed_files=frozenset(),
+        reasoning="done",
+        ledger=ledger,
+    )
+
+    _finalise_trace(record, result, ledger, 0.1, store)
+    got = store.all()[0]
+    store.close()
+
+    assert got.tokens_subagent == 1_000
+    assert got.tokens_total == 1_000
+
+
+def test_trace_duration_excludes_candidate_observer_time(
+    repo: Path, tmp_path: Path
+) -> None:
+    store = TraceStore.for_repo(tmp_path)
+    clock = iter((0.0, 1.0, 4.0, 10.0))
+
+    with patch("qqcode.orchestrator.time.monotonic", side_effect=lambda: next(clock)):
+        _run(
+            repo,
+            [fa_finish("done")],
+            mode="full",
+            trace_store=store,
+            on_candidate=lambda _candidate: None,
+        )
+
+    record = store.all()[0]
+    store.close()
+
+    assert record.duration_ms == 7_000
+
+
 # ---------------------------------------------------------------------------
 # run_task integration: all three modes + escalation
 # ---------------------------------------------------------------------------
@@ -213,6 +260,30 @@ class TestRunTaskIntegration:
         result, _ = _run(repo, [fa_write_file(), fa_finish("wrote")], mode="full")
         assert result.success
         assert "out.txt" in result.changed_files
+
+    def test_failed_fullagent_candidate_is_observable_before_cleanup(
+        self, repo: Path
+    ) -> None:
+        """A max-turns patch must be inspectable before its shadow is discarded."""
+        seen: list[str] = []
+
+        def inspect_candidate(candidate: Path) -> None:
+            seen.append((candidate / "out.txt").read_text())
+            assert not (repo / "out.txt").exists()
+
+        result, _ = _run(
+            repo,
+            [fa_write_file("out.txt")],
+            mode="full",
+            max_turns=1,
+            dry_run=False,
+            on_candidate=inspect_candidate,
+        )
+
+        assert not result.success
+        assert result.finish_reason == "max_turns"
+        assert seen == ["result\n"]
+        assert not (repo / "out.txt").exists()
 
     def test_mode_fast_fastpath_succeeds(self, repo: Path) -> None:
         result, _ = _run(repo, [patch_ok()], mode="fast")
@@ -306,11 +377,19 @@ class TestRunTaskIntegration:
         to recover the cause is to monkey-patch the model adapter.
         """
         store = TraceStore.for_repo(tmp_path)
+        observed: list[bool] = []
         # Empty script → FakeAdapter raises on the first call → graph errors out.
-        result, _ = _run(repo, [], mode="full", trace_store=store)
+        result, _ = _run(
+            repo,
+            [],
+            mode="full",
+            trace_store=store,
+            on_candidate=lambda candidate: observed.append(candidate.exists()),
+        )
         records = store.all()
         store.close()
         assert result.success is False
+        assert observed == [True]
         assert records[0].finish_reason == "error"
         assert "script exhausted" in records[0].finish_summary
 

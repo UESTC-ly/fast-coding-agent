@@ -17,9 +17,13 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
+from qqcode.memory.trace import TraceRecord, TraceStore
+from qqcode.models.protocol import CostLedger
 
 _BENCH = Path(__file__).resolve().parent.parent / "benchmarks" / "qqcode_benchmark.py"
 
@@ -77,6 +81,7 @@ def _record() -> Any:
         agent_success=True, mode_used="fastpath", finish_reason="fastpath_ok",
         fastpath_attempted=True, fastpath_success=True, turns_used=0,
         tokens_total=800, tokens_routing=0, tokens_fastpath=800, tokens_fullagent=0,
+        tokens_subagent=0,
         duration_ms=1.0, behavioral_complete=False, acceptance_output="",
     )
 
@@ -188,6 +193,24 @@ class TestRunnerNeverStartedIsAnIncident:
         )
         assert record.behavioral_complete is False
 
+    def test_candidate_startup_regression_is_the_agents_failure(self) -> None:
+        """A working baseline proves the candidate, not the environment, broke startup."""
+        record = _record()
+        bench._apply_acceptance_result(
+            record,
+            bench.AcceptanceOutcome(
+                passed=False,
+                output="src/pkg.py:12\n```\n^\nSyntaxError: invalid syntax",
+            ),
+            baseline_outcome=bench.AcceptanceOutcome(
+                passed=False,
+                output="FAILED tests/test_pkg.py::test_behavior\n1 failed in 0.2s",
+            ),
+        )
+
+        assert record.incident_type is None
+        assert record.behavioral_complete is False
+
     def test_a_failure_whose_traceback_names_an_exception_is_not_excused(self) -> None:
         """Why `_harness_ran` is a whitelist, not an exception-name blacklist.
 
@@ -253,6 +276,354 @@ class TestRunnerNeverStartedIsAnIncident:
         clean = [r for r in rows if r["incident_type"] is None]
 
         assert len(clean) == 2, "both incident rows must drop out of the denominator"
+
+
+class TestFailedCandidateEvaluation:
+    def test_max_turns_run_is_evaluated_in_its_candidate_shadow(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Acceptance must see a failed agent's patch before cleanup, not the base."""
+
+        class Cache:
+            def checkout(self, _url: str, _commit: str, dest: Path) -> None:
+                dest.mkdir(parents=True)
+                (dest / "answer.txt").write_text("baseline\n")
+
+        def fake_run_qqcode(
+            statement: str,
+            workspace: Path,
+            mode: str,
+            config: Any,
+            results_dir: Path,
+            **kwargs: Any,
+        ) -> tuple[Any, float]:
+            del statement, mode, config, results_dir
+            assert kwargs.get("max_turns") == 7
+            candidate = workspace.parent / "agent-shadow"
+            candidate.mkdir()
+            (candidate / "answer.txt").write_text("fixed\n")
+            on_candidate = kwargs.get("on_candidate")
+            if on_candidate is not None:
+                on_candidate(candidate)
+            return SimpleNamespace(
+                success=False,
+                mode_used="fullagent",
+                finish_reason="max_turns",
+                turns_used=30,
+                ledger=CostLedger(),
+                error=None,
+            ), 1.0
+
+        def fake_acceptance(
+            _task: dict[str, Any], workspace: Path, _patch: str, _python: Path
+        ) -> Any:
+            passed = (workspace / "answer.txt").read_text() == "fixed\n"
+            return bench.AcceptanceOutcome(
+                passed=passed,
+                output="1 passed" if passed else "1 failed",
+            )
+
+        monkeypatch.setattr(bench, "_run_qqcode", fake_run_qqcode)
+        monkeypatch.setattr(bench, "_run_acceptance", fake_acceptance)
+
+        record = bench._run_one(
+            task={
+                "id": "candidate-shadow",
+                "category": "simple",
+                "repository_url": "unused",
+                "base_commit": "unused",
+                "fixture": {},
+            },
+            fixture=bench.FixtureMaterial(
+                test_patch="", source_patch="", agent_statement="fix answer"
+            ),
+            mode_label="full",
+            order="AB",
+            cycle=1,
+            cache=Cache(),
+            venv_python=Path(sys.executable),
+            run_dir=tmp_path / "run",
+            config=object(),
+            execute=True,
+            max_turns=7,
+        )
+
+        assert record.finish_reason == "max_turns"
+        assert record.agent_success is False
+        assert record.behavioral_complete is True
+
+    def test_run_one_compares_marker_free_candidate_failure_with_baseline(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Cache:
+            def checkout(self, _url: str, _commit: str, dest: Path) -> None:
+                dest.mkdir(parents=True)
+                (dest / "answer.txt").write_text("baseline\n")
+
+        def fake_run_qqcode(
+            statement: str,
+            workspace: Path,
+            mode: str,
+            config: Any,
+            results_dir: Path,
+            **kwargs: Any,
+        ) -> tuple[Any, float]:
+            del statement, mode, config, results_dir
+            candidate = workspace.parent / "agent-shadow"
+            candidate.mkdir()
+            (candidate / "answer.txt").write_text("```\n")
+            kwargs["on_candidate"](candidate)
+            return SimpleNamespace(
+                success=True,
+                mode_used="fastpath",
+                finish_reason="fastpath_ok",
+                turns_used=0,
+                ledger=CostLedger(),
+                error=None,
+            ), 1.0
+
+        seen: list[Path] = []
+
+        def fake_acceptance(
+            _task: dict[str, Any], workspace: Path, _patch: str, _python: Path
+        ) -> Any:
+            seen.append(workspace)
+            if (workspace / "answer.txt").read_text() == "```\n":
+                return bench.AcceptanceOutcome(
+                    passed=False, output="SyntaxError: invalid syntax"
+                )
+            return bench.AcceptanceOutcome(
+                passed=False,
+                output="FAILED tests/test_answer.py::test_answer\n1 failed in 0.1s",
+            )
+
+        monkeypatch.setattr(bench, "_run_qqcode", fake_run_qqcode)
+        monkeypatch.setattr(bench, "_run_acceptance", fake_acceptance)
+
+        record = bench._run_one(
+            task={
+                "id": "startup-regression",
+                "category": "simple",
+                "repository_url": "unused",
+                "base_commit": "unused",
+                "fixture": {},
+            },
+            fixture=bench.FixtureMaterial(
+                test_patch="", source_patch="", agent_statement="fix answer"
+            ),
+            mode_label="automatic",
+            order="AB",
+            cycle=1,
+            cache=Cache(),
+            venv_python=Path(sys.executable),
+            run_dir=tmp_path / "run",
+            config=object(),
+            execute=True,
+        )
+
+        assert len(seen) == 2
+        assert record.behavioral_complete is False
+        assert record.incident_type is None
+
+
+class TestCandidateObserverTiming:
+    def test_run_duration_excludes_candidate_evaluation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        result = SimpleNamespace(success=True)
+
+        def fake_run_task(**kwargs: Any) -> Any:
+            kwargs["on_candidate"](tmp_path)
+            return result
+
+        clock = iter((0.0, 1.0, 3.0, 10.0))
+        monkeypatch.setattr(bench, "run_task", fake_run_task)
+        monkeypatch.setattr(bench.time, "monotonic", lambda: next(clock))
+
+        got, duration_ms = bench._run_qqcode(
+            statement="fix it",
+            workspace=tmp_path,
+            mode="full",
+            config=object(),
+            results_dir=tmp_path,
+            on_candidate=lambda _candidate: None,
+        )
+
+        assert got is result
+        assert duration_ms == 8_000
+
+
+class TestFocusedScheduling:
+    def test_automatic_mode_schedules_only_the_two_crossover_orders(self) -> None:
+        task = {"id": "simple", "category": "simple"}
+
+        schedule = bench._schedule([task], cycles=2, mode="automatic")
+
+        assert [(mode, order, cycle) for _, mode, order, cycle in schedule] == [
+            ("automatic", "AB", 1),
+            ("automatic", "BA", 1),
+            ("automatic", "AB", 2),
+            ("automatic", "BA", 2),
+        ]
+
+    def test_full_mode_schedules_no_automatic_runs(self) -> None:
+        task = {"id": "simple", "category": "simple"}
+
+        schedule = bench._schedule([task], cycles=1, mode="full")
+
+        assert [(mode, order) for _, mode, order, _ in schedule] == [
+            ("full", "AB"),
+            ("full", "BA"),
+        ]
+
+    def test_report_separates_difficulty_path_and_completion(self) -> None:
+        fastpath = _record()
+        fastpath.task_id = "simple-fastpath"
+        fastpath.behavioral_complete = True
+
+        direct_full = _record()
+        direct_full.task_id = "simple-direct-full"
+        direct_full.mode_used = "fullagent"
+        direct_full.finish_reason = "explicit"
+        direct_full.fastpath_attempted = False
+        direct_full.fastpath_success = False
+        direct_full.behavioral_complete = True
+
+        fallback = _record()
+        fallback.task_id = "simple-fallback"
+        fallback.mode_used = "fullagent"
+        fallback.finish_reason = "explicit"
+        fallback.fastpath_attempted = True
+        fallback.fastpath_success = False
+        fallback.behavioral_complete = False
+
+        routing_error = _record()
+        routing_error.task_id = "medium-error"
+        routing_error.category = "medium"
+        routing_error.mode_used = "error"
+        routing_error.finish_reason = ""
+        routing_error.agent_success = False
+        routing_error.fastpath_attempted = False
+        routing_error.fastpath_success = False
+        routing_error.behavioral_complete = False
+
+        forced_full = _record()
+        forced_full.task_id = "complex-full"
+        forced_full.category = "full_only"
+        forced_full.mode = "full"
+        forced_full.mode_used = "fullagent"
+        forced_full.finish_reason = "explicit"
+        forced_full.fastpath_attempted = False
+        forced_full.fastpath_success = False
+        forced_full.behavioral_complete = True
+
+        report = bench._build_report(
+            [fastpath, direct_full, fallback, routing_error, forced_full], {}
+        )
+        by_difficulty = report["routing_by_difficulty"]
+
+        simple = by_difficulty["simple"]
+        assert simple["automatic_attempted"] == 3
+        assert simple["fastpath_hits"] == 1
+        assert simple["direct_fullagent"] == 1
+        assert simple["fallback_fullagent"] == 1
+        assert simple["completed"] == 2
+        assert simple["completion_rate_all"] == pytest.approx(2 / 3)
+        assert simple["completed_by_path"] == {
+            "fastpath": 1,
+            "direct_fullagent": 1,
+            "fallback_fullagent": 0,
+        }
+
+        medium = by_difficulty["medium"]
+        assert medium["routing_errors"] == 1
+        assert medium["completed"] == 0
+
+        complex_row = by_difficulty["complex"]
+        assert complex_row["automatic_attempted"] == 0
+        assert complex_row["fastpath_hit_rate"] is None
+        assert complex_row["forced_full_attempted"] == 1
+        assert complex_row["forced_full_completed"] == 1
+
+        markdown = bench._markdown(report)
+        assert "| simple | 3 | 1/1 | 1/1 | 0/1 | 0 | 0 | 2 | 0.667 | n/a |" in markdown
+        assert "| complex | 0 | n/a | 0/0 | 0/0 | 0 | 0 | 0 | n/a | 1/1 |" in markdown
+
+
+class TestTraceDiagnostics:
+    def test_success_summary_is_not_mislabeled_as_an_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Cache:
+            def checkout(self, _url: str, _commit: str, dest: Path) -> None:
+                dest.mkdir(parents=True)
+                (dest / "answer.txt").write_text("baseline\n")
+
+        def fake_run_qqcode(
+            statement: str,
+            workspace: Path,
+            mode: str,
+            config: Any,
+            results_dir: Path,
+            **kwargs: Any,
+        ) -> tuple[Any, float]:
+            del statement, mode, config
+            candidate = workspace.parent / "agent-shadow"
+            candidate.mkdir()
+            (candidate / "answer.txt").write_text("fixed\n")
+            kwargs["on_candidate"](candidate)
+
+            trace = TraceRecord()
+            trace.final_success = True
+            trace.mode_used = "fastpath"
+            trace.finish_reason = "fastpath_ok"
+            trace.finish_summary = "fixed the cache"
+            store = TraceStore(results_dir / "trace.db")
+            store.write(trace)
+            store.close()
+            return SimpleNamespace(
+                success=True,
+                mode_used="fastpath",
+                finish_reason="fastpath_ok",
+                turns_used=0,
+                ledger=CostLedger(),
+                error=None,
+            ), 1.0
+
+        def fake_acceptance(
+            _task: dict[str, Any], workspace: Path, _patch: str, _python: Path
+        ) -> Any:
+            return bench.AcceptanceOutcome(
+                passed=(workspace / "answer.txt").read_text() == "fixed\n",
+                output="1 passed",
+            )
+
+        monkeypatch.setattr(bench, "_run_qqcode", fake_run_qqcode)
+        monkeypatch.setattr(bench, "_run_acceptance", fake_acceptance)
+
+        record = bench._run_one(
+            task={
+                "id": "trace-summary",
+                "category": "simple",
+                "repository_url": "unused",
+                "base_commit": "unused",
+                "fixture": {},
+            },
+            fixture=bench.FixtureMaterial(
+                test_patch="", source_patch="", agent_statement="fix answer"
+            ),
+            mode_label="automatic",
+            order="AB",
+            cycle=1,
+            cache=Cache(),
+            venv_python=Path(sys.executable),
+            run_dir=tmp_path / "run",
+            config=object(),
+            execute=True,
+        )
+
+        assert record.agent_success is True
+        assert record.error is None
 
 
 # ---------------------------------------------------------------------------

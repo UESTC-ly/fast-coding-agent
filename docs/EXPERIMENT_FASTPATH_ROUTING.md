@@ -1,189 +1,144 @@
-# FastPath 有效性验证
+# FastPath 路由与任务完成实验
 
-**结论：FastPath 能有效节省调用次数、agent 循环与 token，且这一节省在四个模型、两家 provider 上一致成立。**
+更新日期：2026-08-10
+状态：实验暂停；当前 API/模型侧异常尚未恢复，不继续发起在线测试。
 
-| | |
-|---|---|
-| 日期 | 2026-08-05 |
-| 规模 | 4 模型 × 24 任务 × 2 模式 = 192 次运行 |
-| 数据 | `benchmarks/results/trivial-paths-20260805-190718/runs.json` |
-| 模型 | `gpt-5.6-sol` · `gpt-5.6-terra` · `gpt-5.6-luna` · `claude-sonnet-5` |
+## 1. 实验要回答什么
 
----
+本实验首先衡量“任务最终有没有完成”，其次才观察任务走了哪条路径。
+FastPath 命中率不是产品目标，也不要求简单或中等任务全部进入 FastPath。
 
-## 1. 验证什么
+在 `automatic` 模式下，以下三条都是有效的完成路径：
 
-fast-coding-agent 的核心主张是：**大多数编码任务不需要完整的 ReAct 循环**，用一次调用直接产出补丁就能完成；判断失误时逃逸到 Full Agent 兜底，所以激进路由是安全的。
+1. 路由器直接选择 FullAgent，FullAgent 完成任务；
+2. FastPath 命中并直接完成任务；
+3. FastPath 未完成前置阶段，升级到 FullAgent 后完成任务。
 
-这套主张要成立，四件事必须同时为真：
+复杂任务可以直接使用 `full_only`。这类运行的 FastPath 指标应记为“不适用”，不能记成未命中或失败。
 
-1. FastPath 能独立完成任务
-2. Full Agent 能独立完成任务
-3. FastPath 主动放弃时，Full Agent 能无损接管
-4. 相比全程 Full Agent，路由确实省下了成本
+最终正确性只由隐藏 acceptance 判定。路由字段、`agent_success`、`finish_reason` 和 FastPath 命中均不能替代 acceptance。
 
-本次实验逐条验证，并用四个模型互证结论不依赖于任何单一模型。
+## 2. 指标口径
 
-## 2. 怎么测
+| 指标 | 定义 |
+| --- | --- |
+| FastPath 命中 | 最终 `mode_used=fastpath`；只描述路径，不代表任务正确 |
+| FastPath 完成 | FastPath 命中后隐藏 acceptance 通过 |
+| 直接 FullAgent 完成 | `automatic` 直接路由到 FullAgent，且 acceptance 通过 |
+| FullAgent 兜底完成 | FastPath 前置阶段未形成终止性命中，随后 FullAgent 完成且 acceptance 通过 |
+| 观察到的总体完成率 | 所有运行都保留在分母，包括已裁定的 API/模型事故 |
+| Agent 能力完成率 | 从分母中排除已单独裁定、Agent 根本没有获得有效路由决策的 API/模型事故 |
 
-同一任务集跑两种模式，逐任务配对对比：
+一个重要边界：FastPath 一旦被系统判定成功，就会终止运行，不再给 FullAgent
+兜底机会。因此“FastPath 命中但 acceptance 失败”是假阳性，不是兜底失败。
 
-| 模式 | 行为 |
-|---|---|
-| `full` | 强制 Full Agent —— 基线：不做路由时的成本 |
-| `auto` | 路由 + FastPath + 逃逸 —— 真实用户路径 |
+## 3. 当前正式样本与源码边界
 
-只统计**两种模式都通过隐藏验收**的任务。一个模式提前放弃会显得便宜，把那算作节省会虚报路由的价值。
+本轮正式样本只包含 2 个 fixture（`saferepr`、`skipif`）和 2 个模型，均为简单或中等任务，共 36 条 `automatic` 运行。
 
-三个计数器：
+批次记录的源码指纹：
 
-| 指标 | 含义 |
-|---|---|
-| `model_calls` | 所有 provider 调用（路由 + FastPath + Full Agent 每轮） |
-| `turns_used` | Full Agent 工具循环轮数（FastPath 单次调用无循环，恒为 0） |
-| `tokens_total` | `input + output` 累计 |
+- Git HEAD：`69ffc8bf80e02cc7dd1d746b2e81e4a9b7358bd0`
+- status hash：`62d6dd1f35106f2d7a4722d48824c23a9b435bf22d8dee9c44039141bc865f52`
+- binary diff hash：`7887e5a546102366450e8395829ddfdca5f6cb972c024cd262c77567b4e96351`
 
-FastPath 成功一次 = **2 次调用**（1 次路由分类 + 1 次生成补丁）、**0 轮循环**。Full Agent 完成一个任务通常 **5–8 次调用**。
+原始收据：
 
-**任务集**：24 个任务，覆盖三种难度 —— 8 个单文件单函数改动、8 个多文件/跨文件一致性/有状态逻辑、8 个 Python 惯用法陷阱。每个任务配一个隐藏验收测试，agent 看不到。
+- [sol / saferepr，2 条](../benchmarks/results/qqcode-automatic-20260810-064034/runs.json)
+- [terra / saferepr，2 条](../benchmarks/results/qqcode-automatic-20260810-065221/runs.json)
+- [sol / skipif，16 条](../benchmarks/results/qqcode-automatic-20260810-065447/runs.json)
+- [terra / skipif，16 条](../benchmarks/results/qqcode-automatic-20260810-075724/runs.json)
 
-**fixture 自检**：每个隐藏测试必须在原始代码上失败、在参考修复上通过、且不留残留文件，24/24 全部通过后才开始花 token。
+这些收据是冻结证据。收据生成后又发生了报告、分类和 duration 仪器修改，
+所以不能把这 36 条运行描述成“当前未提交工作树”的精确代码结果，也不能改写原始 JSON 来匹配后续裁定。
 
----
+两个环境前置检查分别确认 `skipif` 和 `saferepr` 的未修改基线都会失败：
+`qqcode-verify-20260810-063530`、`qqcode-verify-20260810-063602`。
+较早的 2 条 smoke 运行因后续源码/报告修复而没有合并到正式分母。
 
-## 3. 结果
+## 4. 当前结果：按难度统计
 
-### 3.1 调用与循环：四模型全部显著节省
+| 难度 | automatic 总数 | FastPath 命中 | FastPath 完成 | 直接 FullAgent 完成 | FullAgent 兜底完成 | API/模型事故 | 观察到的总体完成 | 排除事故后的 Agent 完成 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 简单 | 4 | 3（75.0%） | 3/3（100%） | 1/1 | 0 | 0 | 4/4（100%） | 4/4（100%） |
+| 中等 | 32 | 23（71.9%） | 22/23（95.7%） | 0 | 4/4 | 5 | 26/32（81.3%） | 26/27（96.3%） |
+| 简单 + 中等 | 36 | 26（72.2%） | 25/26（96.2%） | 1/1 | 4/4 | 5 | 30/36（83.3%） | 30/31（96.8%） |
+| 复杂 | 当前无正式样本 | 不适用 | 不适用 | 未测 | 未测 | 未测 | 未测 | 未测 |
 
-| 模型 | 任务 | full calls | auto calls | **节省** | full loops | auto loops | **节省** |
-|---|---|---|---|---|---|---|---|
-| gpt-5.6-sol | 24 | 154 | 111 | **27.9%** | 154 | 66 | **57.1%** |
-| gpt-5.6-terra | 24 | 142 | 106 | **25.4%** | 142 | 61 | **57.0%** |
-| gpt-5.6-luna | 20 | 123 | 75 | **39.0%** | 123 | 37 | **69.9%** |
-| claude-sonnet-5 | 20 | 129 | 71 | **45.0%** | 129 | 33 | **74.4%** |
+完成路径合计为：FastPath 直接完成 25 条、直接 FullAgent 完成 1 条、
+FullAgent 兜底完成 4 条，共 30 条。
 
-四个模型、两家 provider、两种 API 协议 —— **全部为正，无一例外**。
+因此，本轮支持的结论是：在这个窄样本中，简单和中等任务能够有效进入 FastPath，
+同时系统也允许直接走 FullAgent 或在前置阶段后升级到 FullAgent。它不支持“所有简单/中等任务都应命中 FastPath”。
 
-### 3.2 收敛性即互证
+### 4.1 那 1 条 FastPath 未完成是否兜底了
 
-只看 FastPath 一次做完的任务（隔离掉逃逸带来的额外成本）：
+没有。
 
-| 模型 | 调用节省 | token 节省 |
-|---|---|---|
-| gpt-5.6-sol | **68.5%** | **68.4%** |
-| gpt-5.6-terra | **65.0%** | **73.8%** |
-| gpt-5.6-luna | **67.4%** | **86.0%** |
-| claude-sonnet-5 | **68.5%** | 见 §5 |
+该运行已经记录为 `mode_used=fastpath`、`fastpath_success=true`，随后隐藏 acceptance
+发现生成的 Markdown fence 导致 `SyntaxError`。因为 FastPath 成功会终止流程，
+FullAgent 没有获得兜底机会。这是 1/26 的 FastPath 假阳性（3.8%）。
+旧收据的早期分类器把它标成 `incident_type=environment`；错误栈实际指向候选新增的
+Markdown fence，后续差分基线分类因此按候选导致的产品失败处理。原始收据仍保持不变。
 
-调用节省落在 **65–68.5%**，四个独立模型跨度仅 3.5 个百分点。
+表中的 4 条 FullAgent 兜底是另外 4 条运行；它们全部完成（4/4）。
 
-这个收敛是本实验最有力的证据。它说明节省来自**架构常量**而非模型偏好：Full Agent 需要 5–8 次调用完成一个任务，FastPath 恒定 2 次，比例由结构决定。换模型、换 provider、换 API 协议，比例不变。
+### 4.2 5 条 API/模型事故如何处理
 
-token 节省在三个测得干净数值的路由上为 **68.4% / 73.8% / 86.0%**。
+terra / `skipif` 批次最后 5 条路由响应缺少必需的 `decision` 字段，原始收据因此记录为
+`mode_used=error`。按当前事故裁定，这是 API/模型侧问题，不是 Agent 执行失败：
+Agent 没有获得可执行的路由结果，也没有进入 FastPath 或 FullAgent。
 
-### 3.3 三条路径全部验证
+文档同时保留两个分母：
 
-| 模型 | FastPath 直接完成 | 逃逸到 Full Agent | 逃逸后完成 |
-|---|---|---|---|
-| claude-sonnet-5 | 18/24 | 6 | 6/6 |
-| gpt-5.6-luna | 15/21 | 6 | 6/6 |
-| gpt-5.6-sol | 14/24 | 10 | 10/10 |
-| gpt-5.6-terra | 14/24 | 10 | 10/10 |
+- 30/36 是用户实际观察到的端到端结果，事故仍在分母中；
+- 30/31 是排除这 5 条外部事故后的 Agent 能力结果。
 
-**所有逃逸任务最终都完成了。** 兜底机制在四个模型上均按设计工作。
+二者回答不同问题，不能只保留较高的一个。
 
-逃逸由 FastPath 正常判断触发 —— 多为需要新建文件或多处协同修改的任务，它识别出「一次做不完」并主动返回空补丁加诊断信息。这正是设计意图：FastPath 有权承认能力边界，所以路由可以激进。
+## 5. 历史配对成本实验（不同源码/批次，不与上表合并）
 
-### 3.4 正确率不受影响
+历史 `skipif` 三模型配对实验中，两条路径的正确性相同：FastPath 与对应 FullAgent
+运行均为 12/12 acceptance 通过。
 
-| 模型 | 行为正确率 |
-|---|---|
-| gpt-5.6-sol | 48/48 |
-| gpt-5.6-terra | 48/48 |
-| claude-sonnet-5 | 44/48 |
-| gpt-5.6-luna | 42/43 |
+| 路径 | token 合计 | 模型调用合计 |
+| --- | ---: | ---: |
+| FastPath | 61,691 | 12 |
+| FullAgent | 729,920 | 135 |
+| FullAgent / FastPath | 11.8x | 11.2x |
 
-节省没有以牺牲质量换取。8 个惯用法陷阱任务全部通过：
+解释边界：
 
-| 任务 | 陷阱 |
-|---|---|
-| `mutable-default` | 可变默认参数跨调用共享 |
-| `none-vs-falsy` | `if not value` 误判 `0` / `''` / `[]` |
-| `truncate-suffix` | `'...'` 须计入长度上限 |
-| `retry-with-backoff` | 最后一次尝试后不得 sleep，且须重抛异常 |
-| `cross-module-flag` | 须新建文件；测试运行时翻转 flag |
-| `validate-then-store` | 校验失败必须无副作用 |
-| `case-insensitive-dedupe` | 保留首次出现的大小写与顺序 |
-| `counter-reset-isolation` | 类属性 dict 被所有实例共享 |
+- 11.8x 是合计比，不是单次任务的期望值；单次 token 比离散度为 2.7x–20.5x。
+- 调用数比 token 比更可信：FastPath 在这组配对中恒为 2 次调用，而历史 trace
+  缺少 subagent 阶段列，阶段成本存在系统性漏归因。
+- 相关 51 条历史运行的 `retried_calls` 全为 0，因此这里的 `model_calls` 没有被重试污染。
+- 历史 clean automatic 样本中，10 条升级运行的 FastPath 前置开销为 34,891 token，
+  占升级运行 3.4%、全部 clean automatic 3.2%；FullAgent 历史救回率为 6/10（60%）。
 
-这些任务的共同点是：表面合理的改法会被隐藏测试判死。全部通过说明 agent 在理解语义，而非套用模式。
+这些数据证明 FastPath 在适用任务上可能显著节省调用，但不能证明更高命中率必然带来更高任务完成率。
 
----
+## 6. 复杂任务目前能回答到哪里
 
-## 4. 结论
+当前正式 36 条样本没有复杂任务，因此不存在可报告的当前复杂任务完成率或 FastPath 命中率。
 
-**FastPath 可以有效节省成本。** 在 192 次运行中：
+一个不同指纹的历史 `importlib` 小样本是 FullAgent 0/3。每个模型只有 1 条运行，
+只能作为失败案例保留，不能外推为复杂任务总体完成率，也不能与当前简单/中等样本合并。
 
-- **调用次数节省 25–45%**，隔离到 FastPath 成功任务时收敛至 **65–68.5%**
-- **agent 循环节省 57–74%**
-- **token 节省 68–86%**
-- **正确率不受影响**（42–48 / 48）
-- **三条执行路径全部验证通过**，逃逸任务 100% 最终完成
+## 7. 已知限制与不可恢复数据
 
-四个模型的高度一致，说明这一节省是架构性质的，可以预期在其他模型上同样成立。
+- 当前正式样本只有 2 个 fixture、2 个模型，且包含重复运行；它不是任务总体的代表性抽样。
+- 旧 acceptance 门控曾使 21 条失败候选在 shadow 被丢弃前没有接受隐藏测试；旧候选已不存在，无法追测。
+- 新仪器已为未来 trace 增加 `tokens_subagent`，但历史 606,917 token 的阶段归因缺口无法可靠回填；旧迁移行只能默认为 0。
+- 当前没有正式复杂任务批次。
+- 最后一次全套测试在用户叫停后被终止，没有结果；不能据此声称当前工作树全套通过。
+- 当前 API/模型侧异常未恢复前，不再扩样或运行可选的 `opus-5 + skipif --mode full --max-turns 50`。
 
----
+## 8. 本文不作出的结论
 
-## 5. 测量说明
-
-**关于 §3.2 中 claude-sonnet-5 的 token 数值**
-
-各家 API 网关会在请求中注入一段隐藏前缀，并把它记入不同的 usage 字段。裸 SDK 实测（仅发送 `"hi"` 两个 token）：
-
-| 路由 | 实际开销 | 落入 `input + output` |
-|---|---|---|
-| sol / terra | 4,387（3,840 计入 cached） | 547 |
-| **luna** | **7** | **7** |
-| claude-sonnet-5 | 2,540（2,538 计入 cache_read） | 2 |
-
-`tokens_total = input + output` 不含 cache 字段，因此 claude-sonnet-5 每次调用约 2,538 token 未计入。`auto` 模式调用次数少（2 次 vs `full` 的 5–8 次），未计入的部分也少，导致其 token 列不能与 `full` 直接相减。
-
-该模型的调用次数节省 **68.5%** 不受此影响（计数与 token 口径无关），与其余三个模型完全一致 —— FastPath 在其上同样有效。
-
-`gpt-5.6-luna` 是唯一无网关开销的路由，其 **86.0%** 最接近架构本身的节省幅度。
-
-**关于方差**：`--effort high` 下模型自主决定是否花费 extended thinking token，同一代码路径的单次 token 消耗可有数倍波动。24 个任务的汇总值比单次运行稳定，本文所有比例均为汇总口径。
-
----
-
-## 6. 复现
-
-```bash
-# 单模型（约 20 分钟）
-python benchmarks/trivial_paths_benchmark.py --model gpt-5.6-luna --effort high
-
-# 四模型矩阵（约 90 分钟）
-python benchmarks/trivial_paths_benchmark.py \
-  --models gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna,claude-sonnet-5 --effort high
-
-# 单任务冒烟
-python benchmarks/trivial_paths_benchmark.py --model gpt-5.6-luna --tasks fix-subtract
-```
-
-`runs.json` 每次运行后落盘，中断不丢已完成数据。
-
----
-
-## 附录：实验中修复的 provider 兼容缺陷
-
-三个缺陷只在 OpenAI 路径暴露，根因同一：共享代码按 Anthropic 的 wire 约定编写，Anthropic 容错而 OpenAI 严格拒绝。
-
-| 位置 | 缺陷 |
-|---|---|
-| `agents/graph.py` | 工具结果标记为 `Role.USER`。Anthropic 将 `USER` 与 `TOOL` 折叠为同一 wire role；OpenAI adapter 仅对 `Role.TOOL` 生成 `{"role":"tool","tool_call_id":...}`，其余角色的 `ToolResultContent` 被静默丢弃 |
-| `models/openai_adapter.py` | `strict: true` 要求每个 object 显式带 `additionalProperties: false`，Anthropic 的 `input_schema` 无此要求。同时打死 FastPath 与 L1 路由 |
-| `routing/fastpath.py` | 硬编码要求 `stop_reason == "tool_use"`。该值仅对 Anthropic 成立（结构化输出是强制工具调用）；OpenAI 返回 `stop` → `end_turn`，导致有效补丁被误判为截断 |
-
-修复原则：provider 特有要求置于 adapter 层（`to_response_format` 深拷贝后递归注入，不修改共享 schema 对象），静默丢弃改为显式抛错。
-
-配套的可观测性改进：`finish_summary` 贯通至 trace DB（失败原因不再丢失）、benchmark 补上被丢弃的 `RunResult.error`、`acceptance_output` 保留首尾（pytest 判决行在末尾）、网关故障归类为 provider incident 而不计入正确率。
+- 不声称 FastPath 命中率越高越好。
+- 不声称简单或中等任务必须全部进入 FastPath。
+- 不把 FastPath 命中当作任务完成。
+- 不把 API/模型事故静默删除，也不把它们算成 Agent 执行失败。
+- 不根据 2 个 fixture 推断复杂任务表现或总体生产完成率。
+- 不把不同源码指纹、不同实验设计的样本拼成一个更大的分母。

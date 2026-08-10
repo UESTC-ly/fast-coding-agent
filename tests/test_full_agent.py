@@ -275,6 +275,7 @@ class TestFullAgentLoop:
             tool_completion("read_file", path="hello.txt"),
         ])
         result = execute_full_agent(self._inp(max_turns=3), self.workspace, client)
+        assert not result.success
         assert result.finish_reason == "max_turns"
         assert result.turns_used == 3
 

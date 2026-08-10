@@ -29,10 +29,11 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
@@ -40,7 +41,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from qqcode.config import Config  # noqa: E402
 from qqcode.memory.trace import TraceStore  # noqa: E402
-from qqcode.orchestrator import run_task  # noqa: E402
+from qqcode.orchestrator import Mode, RunResult, run_task  # noqa: E402
 
 TASKS_PATH = Path(__file__).parent / "tasks" / "real_tasks_v2.json"
 
@@ -87,7 +88,8 @@ VENV_CACHE_DIR = CACHE_ROOT / "venvs"
 _HF_ENDPOINT = "https://datasets-server.huggingface.co/rows"
 _FETCH_ATTEMPTS = 3
 _ACCEPT_TIMEOUT = 180  # seconds per acceptance command
-_MODE_MAP = {"automatic": "auto", "full": "full"}
+_MODE_MAP: dict[str, Mode] = {"automatic": "auto", "full": "full"}
+ScheduleMode = Literal["both", "automatic", "full"]
 
 # Retry policy for network-bound git operations. Only transient network faults
 # are retried; a bad commit hash or corrupt repo fails immediately.
@@ -120,6 +122,7 @@ class RunRecord:
     tokens_routing: int
     tokens_fastpath: int
     tokens_fullagent: int
+    tokens_subagent: int
     duration_ms: float
     # Evaluator outcome
     behavioral_complete: bool    # hidden acceptance passed
@@ -350,7 +353,12 @@ class RepoCache:
 INCIDENT_TEST_CONFLICT = "test_conflict"
 
 
-def _apply_acceptance_result(record: RunRecord, outcome: AcceptanceOutcome) -> None:
+def _apply_acceptance_result(
+    record: RunRecord,
+    outcome: AcceptanceOutcome,
+    *,
+    baseline_outcome: AcceptanceOutcome | None = None,
+) -> None:
     """Record an acceptance outcome, attributing a patch conflict as an incident.
 
     Kept separate from `_run_acceptance` so both call sites attribute
@@ -388,7 +396,10 @@ def _apply_acceptance_result(record: RunRecord, outcome: AcceptanceOutcome) -> N
         # a FileNotFoundError still reads as "the harness ran" and stays the
         # agent's failure. That direction matters: this branch must not become a
         # way for genuine failures to be excused as infrastructure.
-        if not _harness_ran(outcome.output):
+        baseline_proves_harness = baseline_outcome is not None and (
+            baseline_outcome.passed or _harness_ran(baseline_outcome.output)
+        )
+        if not _harness_ran(outcome.output) and not baseline_proves_harness:
             record.incident_type = "environment"
 
 
@@ -569,7 +580,7 @@ def _resolve_python(want: str | None) -> str:
 
 def _ensure_venv(task: dict[str, Any], venv_cache: Path) -> Path:
     fx = task["fixture"]
-    key = fx.get("runtime_key", "default")
+    key = str(fx.get("runtime_key", "default"))
     packages = fx.get("runtime_packages", [])
     python_exe = _resolve_python(_required_python(fx))
 
@@ -706,23 +717,41 @@ def _run_acceptance(
 def _run_qqcode(
     statement: str,
     workspace: Path,
-    mode: str,
+    mode: Mode,
     config: Config,
     results_dir: Path,
     *,
     model: str | None = None,
     provider: str | None = None,
     reasoning_effort: str | None = None,
-) -> tuple[Any, float]:
+    on_candidate: Callable[[Path], None] | None = None,
+    max_turns: int = 30,
+) -> tuple[RunResult, float]:
     """Run QQCode and return (RunResult, duration_ms).
 
     model/provider/reasoning_effort are passed explicitly rather than via env
     vars: nothing reads a MODEL env var, so setting one silently left the run on
     default tier models while the report claimed otherwise.
+
+    The returned duration excludes time spent in ``on_candidate``. Hidden
+    acceptance is evaluator work, not agent latency, and can vary substantially
+    by fixture.
     """
     store_path = results_dir / "trace.db"
     store = TraceStore(store_path)
     t0 = time.monotonic()
+    observer_elapsed = 0.0
+
+    def observe_candidate(candidate: Path) -> None:
+        nonlocal observer_elapsed
+        started = time.monotonic()
+        try:
+            if on_candidate is not None:
+                on_candidate(candidate)
+        finally:
+            observer_elapsed += time.monotonic() - started
+
+    candidate_observer = observe_candidate if on_candidate is not None else None
     try:
         result = run_task(
             task=statement,
@@ -734,10 +763,12 @@ def _run_qqcode(
             model=model,
             reasoning_effort=reasoning_effort,
             trace_store=store,
+            on_candidate=candidate_observer,
+            max_turns=max_turns,
         )
     finally:
         store.close()
-    duration_ms = (time.monotonic() - t0) * 1000
+    duration_ms = max(0.0, time.monotonic() - t0 - observer_elapsed) * 1000
     return result, duration_ms
 
 
@@ -760,6 +791,7 @@ def _run_one(
     model: str | None = None,
     provider: str | None = None,
     reasoning_effort: str | None = None,
+    max_turns: int = 30,
 ) -> RunRecord:
     workspace = run_dir / "workspace"
     base = RunRecord(
@@ -768,7 +800,8 @@ def _run_one(
         agent_success=False, mode_used="", finish_reason="",
         fastpath_attempted=False, fastpath_success=False,
         turns_used=0, tokens_total=0, tokens_routing=0,
-        tokens_fastpath=0, tokens_fullagent=0, model_calls=0, retried_calls=0,
+        tokens_fastpath=0, tokens_fullagent=0, tokens_subagent=0,
+        model_calls=0, retried_calls=0,
         duration_ms=0.0,
         behavioral_complete=False, acceptance_output="",
     )
@@ -835,6 +868,19 @@ def _run_one(
 
     # --- timed agent run ---
     qqcode_mode = _MODE_MAP.get(mode_label, "auto")
+    candidate_outcome: AcceptanceOutcome | None = None
+
+    def evaluate_candidate(candidate: Path) -> None:
+        nonlocal candidate_outcome
+        try:
+            candidate_outcome = _run_acceptance(
+                task, candidate, fixture.test_patch, venv_python
+            )
+        except Exception as exc:
+            candidate_outcome = AcceptanceOutcome(
+                passed=False, output=f"[eval error: {exc}]"
+            )
+
     try:
         result, duration_ms = _run_qqcode(
             statement=fixture.agent_statement,
@@ -845,6 +891,8 @@ def _run_one(
             model=model,
             provider=provider,
             reasoning_effort=reasoning_effort,
+            on_candidate=evaluate_candidate,
+            max_turns=max_turns,
         )
     except Exception as exc:
         base.error = f"agent error: {exc}"
@@ -870,6 +918,7 @@ def _run_one(
     base.tokens_routing = by_phase.get("routing", 0)
     base.tokens_fastpath = by_phase.get("fastpath", 0)
     base.tokens_fullagent = by_phase.get("fullagent", 0)
+    base.tokens_subagent = by_phase.get("subagent", 0)
     base.model_calls = s.get("calls", 0)
     base.retried_calls = s.get("retried_calls", 0)
     base.duration_ms = duration_ms
@@ -887,7 +936,7 @@ def _run_one(
             # this an `error` finish_reason arrives with no diagnosable cause.
             if t.fastpath_reason and t.fastpath_reason != "ok":
                 base.fastpath_reason = t.fastpath_reason
-            if not base.error and t.finish_summary:
+            if not base.agent_success and not base.error and t.finish_summary:
                 base.error = t.finish_summary
     except Exception:
         pass
@@ -902,8 +951,27 @@ def _run_one(
 
     # --- evaluate: apply hidden test + run acceptance ---
     try:
-        outcome = _run_acceptance(task, workspace, fixture.test_patch, venv_python)
-        _apply_acceptance_result(base, outcome)
+        outcome = candidate_outcome or _run_acceptance(
+            task, workspace, fixture.test_patch, venv_python
+        )
+        baseline_outcome: AcceptanceOutcome | None = None
+        if (
+            candidate_outcome is not None
+            and not outcome.passed
+            and not outcome.conflict
+            and not _harness_ran(outcome.output)
+        ):
+            try:
+                baseline_outcome = _run_acceptance(
+                    task, workspace, fixture.test_patch, venv_python
+                )
+            except Exception as exc:
+                baseline_outcome = AcceptanceOutcome(
+                    passed=False, output=f"[baseline eval error: {exc}]"
+                )
+        _apply_acceptance_result(
+            base, outcome, baseline_outcome=baseline_outcome
+        )
     except Exception as exc:
         base.acceptance_output = f"[eval error: {exc}]"
 
@@ -915,28 +983,135 @@ def _run_one(
 # ---------------------------------------------------------------------------
 
 
-def _schedule(tasks: list[dict[str, Any]], cycles: int) -> list[tuple[dict, str, str, int]]:
-    """Return (task, mode, order, cycle) in AB/BA order.
+def _schedule(
+    tasks: list[dict[str, Any]],
+    cycles: int,
+    mode: ScheduleMode = "both",
+) -> list[tuple[dict[str, Any], str, str, int]]:
+    """Return (task, mode, order, cycle), optionally for one focused arm.
 
     full_only tasks run only in full mode (no AB/BA pairing).
     """
-    runs: list[tuple[dict, str, str, int]] = []
+    runs: list[tuple[dict[str, Any], str, str, int]] = []
     for task in tasks:
         cat = task.get("category", "")
         for cycle in range(1, cycles + 1):
             if cat == "full_only":
-                runs.append((task, "full", "only", cycle))
-            else:
+                if mode in {"both", "full"}:
+                    runs.append((task, "full", "only", cycle))
+            elif mode == "both":
                 runs.append((task, "automatic", "AB", cycle))
                 runs.append((task, "full",      "AB", cycle))
                 runs.append((task, "full",      "BA", cycle))
                 runs.append((task, "automatic", "BA", cycle))
+            elif mode == "automatic":
+                runs.append((task, "automatic", "AB", cycle))
+                runs.append((task, "automatic", "BA", cycle))
+            else:
+                runs.append((task, "full", "AB", cycle))
+                runs.append((task, "full", "BA", cycle))
     return runs
 
 
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
+
+
+def _routing_by_difficulty(records: list[RunRecord]) -> dict[str, dict[str, Any]]:
+    """Separate routing decisions from behavioral completion by task difficulty.
+
+    Simple and medium tasks use automatic-mode runs as the policy cohort.  A
+    ``full_only`` task is intentionally ineligible for FastPath, so complex
+    rows expose the forced-FullAgent cohort without inventing a zero-percent
+    FastPath rate.
+    """
+    category_to_difficulty = {
+        "simple": "simple",
+        "medium": "medium",
+        "full_only": "complex",
+    }
+    result: dict[str, dict[str, Any]] = {}
+
+    for difficulty in ("simple", "medium", "complex"):
+        matching = [
+            record
+            for record in records
+            if category_to_difficulty.get(record.category) == difficulty
+        ]
+        automatic = [record for record in matching if record.mode == "automatic"]
+        forced_full = [record for record in matching if record.mode == "full"]
+
+        fastpath = [
+            record for record in automatic if record.mode_used == "fastpath"
+        ]
+        direct_fullagent = [
+            record
+            for record in automatic
+            if record.mode_used == "fullagent" and not record.fastpath_attempted
+        ]
+        fallback_fullagent = [
+            record
+            for record in automatic
+            if record.mode_used == "fullagent" and record.fastpath_attempted
+        ]
+        routed_ids = {
+            id(record)
+            for record in fastpath + direct_fullagent + fallback_fullagent
+        }
+        routing_errors = [
+            record for record in automatic if id(record) not in routed_ids
+        ]
+
+        attempted = len(automatic)
+        clean_automatic = [
+            record for record in automatic if record.incident_type is None
+        ]
+        completed = sum(record.behavioral_complete for record in automatic)
+        completed_clean = sum(
+            record.behavioral_complete for record in clean_automatic
+        )
+        forced_full_completed = sum(
+            record.behavioral_complete for record in forced_full
+        )
+
+        result[difficulty] = {
+            "fastpath_eligible": difficulty != "complex",
+            "automatic_attempted": attempted,
+            "automatic_incidents": attempted - len(clean_automatic),
+            "fastpath_hits": len(fastpath),
+            "fastpath_hit_rate": len(fastpath) / attempted if attempted else None,
+            "direct_fullagent": len(direct_fullagent),
+            "fallback_fullagent": len(fallback_fullagent),
+            "routing_errors": len(routing_errors),
+            "completed": completed,
+            "completion_rate_all": completed / attempted if attempted else None,
+            "completed_clean": completed_clean,
+            "completion_rate_clean": (
+                completed_clean / len(clean_automatic)
+                if clean_automatic
+                else None
+            ),
+            "completed_by_path": {
+                "fastpath": sum(record.behavioral_complete for record in fastpath),
+                "direct_fullagent": sum(
+                    record.behavioral_complete for record in direct_fullagent
+                ),
+                "fallback_fullagent": sum(
+                    record.behavioral_complete for record in fallback_fullagent
+                ),
+            },
+            "forced_full_attempted": len(forced_full),
+            "forced_full_incidents": sum(
+                record.incident_type is not None for record in forced_full
+            ),
+            "forced_full_completed": forced_full_completed,
+            "forced_full_completion_rate_all": (
+                forced_full_completed / len(forced_full) if forced_full else None
+            ),
+        }
+
+    return result
 
 
 def _build_report(
@@ -1041,6 +1216,7 @@ def _build_report(
             "upgrades": sum(1 for r in clean_auto if r.mode_used == "fullagent"),
             "success_rate": fp_completed / fp_attempted if fp_attempted else 0.0,
         },
+        "routing_by_difficulty": _routing_by_difficulty(records),
         "paired": {
             "pairs": len(pairs),
             "token_delta_full_minus_auto": _delta("tokens_total"),
@@ -1056,6 +1232,11 @@ def _markdown(report: dict[str, Any]) -> str:
     fp = report["fastpath"]
     p  = report["paired"]
     d = report.get("derivability", {})
+    by_difficulty = report.get("routing_by_difficulty", {})
+
+    def _format_rate(value: float | None) -> str:
+        return "n/a" if value is None else f"{value:.3f}"
+
     lines = [
         "# QQCode Benchmark Report", "",
     ]
@@ -1087,6 +1268,49 @@ def _markdown(report: dict[str, Any]) -> str:
                 "See `benchmarks/tasks/derivability.json` for the per-fixture reasoning.",
                 "",
             ]
+    if by_difficulty:
+        lines += [
+            "## Routing and Completion by Difficulty", "",
+            "Simple and medium rows describe the automatic routing policy. "
+            "Complex (`full_only`) tasks are not FastPath-eligible and use the "
+            "forced-FullAgent columns instead.",
+            "",
+            "Each path cell is `hidden-acceptance completions / routed runs`; the "
+            "total completion rate retains incidents and routing errors in its denominator.",
+            "",
+            "| Difficulty | Auto attempted | FastPath | Direct FullAgent | "
+            "Fallback FullAgent | Routing errors | Incidents | Total completed | "
+            "Completion rate | Forced Full completed |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for difficulty in ("simple", "medium", "complex"):
+            row = by_difficulty[difficulty]
+            completed_by_path = row["completed_by_path"]
+            fastpath_result = (
+                f"{completed_by_path['fastpath']}/{row['fastpath_hits']}"
+                if row["fastpath_eligible"]
+                else "n/a"
+            )
+            direct_full_result = (
+                f"{completed_by_path['direct_fullagent']}/{row['direct_fullagent']}"
+            )
+            fallback_full_result = (
+                f"{completed_by_path['fallback_fullagent']}/{row['fallback_fullagent']}"
+            )
+            forced_full_result = (
+                f"{row['forced_full_completed']}/{row['forced_full_attempted']}"
+                if row["forced_full_attempted"]
+                else "n/a"
+            )
+            lines.append(
+                f"| {difficulty} | {row['automatic_attempted']} | {fastpath_result} | "
+                f"{direct_full_result} | {fallback_full_result} | "
+                f"{row['routing_errors']} | {row['automatic_incidents']} | "
+                f"{row['completed']} | "
+                f"{_format_rate(row['completion_rate_all'])} | "
+                f"{forced_full_result} |"
+            )
+        lines.append("")
     lines += [
         "## All Runs (every fixture, understates capability)", "",
         "| Metric | Automatic | /full |",
@@ -1145,6 +1369,10 @@ def main() -> int:
                         help="Reasoning effort (OpenAI path only)")
     parser.add_argument("--cycles", type=int, default=1,
                         help="AB/BA cycles per task (default 1)")
+    parser.add_argument("--mode", choices=["both", "automatic", "full"], default="both",
+                        help="Run both AB/BA arms or one focused arm (default both)")
+    parser.add_argument("--max-turns", type=int, default=30,
+                        help="Full Agent turn cap passed to run_task (default 30)")
     parser.add_argument("--tasks-file", default=str(TASKS_PATH),
                         help="Path to real_tasks_v2.json")
     args = parser.parse_args()
@@ -1180,8 +1408,11 @@ def main() -> int:
         print(f"  [{t.get('category','?'):10}] {t['id']}")
 
     # Output directory
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    tag = f"qqcode-{'verify' if args.verify_fixtures else 'abba'}-{ts}"
+    ts = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    run_kind = "verify" if args.verify_fixtures else (
+        "abba" if args.mode == "both" else args.mode
+    )
+    tag = f"qqcode-{run_kind}-{ts}"
     out_dir = RESULTS_ROOT / tag
     out_dir.mkdir(parents=True, exist_ok=True)
     # Shared, persistent caches: reused across invocations rather than rebuilt
@@ -1209,18 +1440,26 @@ def main() -> int:
     schedule = (
         [(t, "automatic", "preflight", 1) for t in tasks]
         if args.verify_fixtures
-        else _schedule(tasks, args.cycles)
+        else _schedule(tasks, args.cycles, mode=args.mode)
     )
+    if not schedule:
+        print(f"No tasks are compatible with --mode {args.mode}")
+        return 1
     print(f"\nScheduled {len(schedule)} runs\n")
 
+    report_mode = "verify_fixtures" if args.verify_fixtures else (
+        "ab_ba" if args.mode == "both" else f"{args.mode}_only"
+    )
     cfg_meta = {
-        "mode": "verify_fixtures" if args.verify_fixtures else "ab_ba",
+        "mode": report_mode,
         # Record only what was actually passed into run_task, so report
         # provenance cannot drift from the request that was really sent.
         "model": args.model,
         "provider": args.provider or config.default_provider,
         "reasoning_effort": args.effort,
         "cycles": args.cycles,
+        "scheduled_mode": args.mode,
+        "max_turns": args.max_turns,
         "tasks": len(tasks),
         "timestamp": ts,
     }
@@ -1248,6 +1487,7 @@ def main() -> int:
             model=args.model or None,
             provider=args.provider or None,
             reasoning_effort=args.effort or None,
+            max_turns=args.max_turns,
         )
         records.append(rec)
 
