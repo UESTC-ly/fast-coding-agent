@@ -39,14 +39,25 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+from benchmarks.qqcode_benchmark_audit import (  # noqa: E402
+    audit_receipts,
+    build_plan,
+    canonical_digest,
+    capture_git_fingerprint,
+    file_receipt,
+    write_json_atomic,
+)
 from qqcode.config import Config  # noqa: E402
 from qqcode.memory.trace import TraceStore  # noqa: E402
 from qqcode.models.errors import StructuredOutputError  # noqa: E402
 from qqcode.orchestrator import Mode, RunResult, run_task  # noqa: E402
 
-TASKS_PATH = Path(__file__).parent / "tasks" / "real_tasks_v2.json"
+TASKS_DIR = Path(__file__).parent / "tasks"
+SHARED_TASKS_PATH = TASKS_DIR / "real_tasks_v2.json"
+EXPANDED_TASKS_PATH = TASKS_DIR / "real_tasks_expansion_v1.json"
+TASKS_PATH = TASKS_DIR / "qqcode_suite_v3.json"
 
-# Derivability audit. Kept in its own file because TASKS_PATH is a symlink to
+# Derivability audit. Kept in its own file because SHARED_TASKS_PATH is a symlink to
 # another project's shared fixture definition — annotating it there would
 # silently change what every run in both projects measures.
 DERIVABILITY_PATH = Path(__file__).parent / "tasks" / "derivability.json"
@@ -60,9 +71,38 @@ DERIVABILITY_VERDICTS = frozenset(
 MEASURABLE_VERDICT = "derivable"
 
 
+def _load_task_bundle(path: Path) -> tuple[list[dict[str, Any]], list[Path]]:
+    """Load a task manifest or a declarative suite of task manifests."""
+    manifest = path.absolute()
+    data = json.loads(manifest.read_text())
+    if "tasks" in data:
+        return list(data["tasks"]), [manifest]
+
+    includes = data.get("task_files")
+    if not isinstance(includes, list) or not includes:
+        raise ValueError(f"{manifest}: expected non-empty tasks or task_files")
+
+    tasks: list[dict[str, Any]] = []
+    inputs = [manifest]
+    for include in includes:
+        child = (manifest.parent / str(include)).absolute()
+        child_data = json.loads(child.read_text())
+        if "task_files" in child_data:
+            raise ValueError(f"{child}: nested task suites are not supported")
+        tasks.extend(child_data.get("tasks", []))
+        inputs.append(child)
+
+    ids = [task["id"] for task in tasks]
+    duplicates = sorted(task_id for task_id in set(ids) if ids.count(task_id) > 1)
+    if duplicates:
+        raise ValueError(f"duplicate task ids across manifests: {duplicates}")
+    return tasks, inputs
+
+
 def load_tasks(path: Path | None = None) -> list[dict[str, Any]]:
-    """Task definitions from the (symlinked) shared fixture manifest."""
-    return list(json.loads((path or TASKS_PATH).read_text())["tasks"])
+    """Task definitions from the local composed suite by default."""
+    tasks, _inputs = _load_task_bundle(path or TASKS_PATH)
+    return tasks
 
 
 def load_derivability(path: Path | None = None) -> dict[str, str]:
@@ -143,6 +183,11 @@ class RunRecord:
     # | "test_conflict"=agent edited a file the hidden test patch also touches,
     #   so the behavioral question was never asked
     incident_type: str | None = None
+    # Fixture readiness receipts. Populated by --verify-fixtures; None on agent
+    # runs so historical records remain distinguishable from new preflights.
+    baseline_failed: bool | None = None
+    reference_passed: bool | None = None
+    preflight_ready: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -168,6 +213,48 @@ class FixtureMaterial:
     test_patch: str
     source_patch: str
     agent_statement: str        # effective prompt sent to QQCode
+
+
+@dataclass(frozen=True)
+class FixtureVerification:
+    """Two-sided fixture proof: broken before, fixed by the reference patch."""
+
+    baseline_failed: bool
+    reference_passed: bool
+    ready: bool
+    baseline_output: str
+    reference_output: str
+    incident_type: str | None = None
+    error: str | None = None
+
+
+def _empty_run_record(
+    task: dict[str, Any], mode: str, order: str, cycle: int
+) -> RunRecord:
+    """Create a neutral receipt before provisioning or agent work starts."""
+    return RunRecord(
+        task_id=task["id"],
+        category=task.get("category", "?"),
+        mode=mode,
+        order=order,
+        cycle=cycle,
+        agent_success=False,
+        mode_used="",
+        finish_reason="",
+        fastpath_attempted=False,
+        fastpath_success=False,
+        turns_used=0,
+        tokens_total=0,
+        tokens_routing=0,
+        tokens_fastpath=0,
+        tokens_fullagent=0,
+        tokens_subagent=0,
+        model_calls=0,
+        retried_calls=0,
+        duration_ms=0.0,
+        behavioral_complete=False,
+        acceptance_output="",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -461,12 +548,39 @@ def _fetch_upstream_commit(task: dict[str, Any], cache: RepoCache) -> FixtureMat
     test_r = subprocess.run(test_cmd, capture_output=True, text=True, check=True)
     test_patch = test_r.stdout
 
-    # source_patch: diff base→fix for all files
-    src_cmd = ["git", "-C", str(bare), "diff", "--binary", base_commit, fix_commit]
-    src_r = subprocess.run(src_cmd, capture_output=True, text=True, check=True)
-    source_patch = src_r.stdout
+    # Validate the historical manifest digest against the complete upstream
+    # commit diff, then expose only declared source paths to the reference
+    # verifier. Applying the complete diff would also apply hidden tests, and
+    # `_run_acceptance` would apply those tests a second time.
+    full_src_cmd = [
+        "git", "-C", str(bare), "diff", "--binary", base_commit, fix_commit
+    ]
+    full_src_r = subprocess.run(
+        full_src_cmd, capture_output=True, text=True, check=True
+    )
+    full_source_patch = full_src_r.stdout
+    source_paths: list[str] = task.get("allowed_paths", [])
+    if not source_paths:
+        raise RuntimeError(
+            f"{task['id']}: upstream_commit requires declared allowed_paths"
+        )
+    source_cmd = [
+        "git",
+        "-C",
+        str(bare),
+        "diff",
+        "--binary",
+        base_commit,
+        fix_commit,
+        "--",
+        *source_paths,
+    ]
+    source_r = subprocess.run(
+        source_cmd, capture_output=True, text=True, check=True
+    )
+    source_patch = source_r.stdout
 
-    if _sha256(source_patch) != fx.get("source_patch_sha256", ""):
+    if _sha256(full_source_patch) != fx.get("source_patch_sha256", ""):
         raise RuntimeError(f"{task['id']}: source patch digest mismatch (upstream_commit)")
     if _sha256(test_patch) != fx.get("test_patch_sha256", ""):
         raise RuntimeError(f"{task['id']}: test patch digest mismatch (upstream_commit)")
@@ -727,6 +841,129 @@ def _run_acceptance(
         shutil.rmtree(eval_dir, ignore_errors=True)
 
 
+def _verify_fixture(
+    task: dict[str, Any],
+    workspace: Path,
+    fixture: FixtureMaterial,
+    venv_python: Path,
+) -> FixtureVerification:
+    """Prove a fixture fails at baseline and passes its pinned reference fix.
+
+    This is a generic apparatus check.  It uses only the task's declared
+    baseline pattern, source patch, hidden test patch, and acceptance command;
+    it contains no task-id or model-specific exceptions.
+    """
+    try:
+        baseline = _run_acceptance(
+            task, workspace, fixture.test_patch, venv_python
+        )
+    except Exception as exc:
+        return FixtureVerification(
+            baseline_failed=False,
+            reference_passed=False,
+            ready=False,
+            baseline_output=f"[baseline eval error: {exc}]",
+            reference_output="",
+            incident_type="environment",
+            error=f"baseline acceptance setup failed: {exc}",
+        )
+
+    pattern = task.get("fixture", {}).get("baseline_failure_pattern", "")
+    pattern_matches = bool(pattern and re.search(pattern, baseline.output))
+    if baseline.conflict:
+        return FixtureVerification(
+            baseline_failed=False,
+            reference_passed=False,
+            ready=False,
+            baseline_output=baseline.output,
+            reference_output="",
+            incident_type="fixture",
+            error="test patch does not apply to the pinned baseline",
+        )
+    if baseline.passed:
+        return FixtureVerification(
+            baseline_failed=False,
+            reference_passed=False,
+            ready=False,
+            baseline_output=baseline.output,
+            reference_output="",
+            incident_type="fixture",
+            error="acceptance already passes on the pinned baseline",
+        )
+    if pattern and not pattern_matches:
+        incident = "environment" if not _harness_ran(baseline.output) else "fixture"
+        return FixtureVerification(
+            baseline_failed=False,
+            reference_passed=False,
+            ready=False,
+            baseline_output=baseline.output,
+            reference_output="",
+            incident_type=incident,
+            error="baseline failure did not match the declared pattern",
+        )
+    if not pattern and not _harness_ran(baseline.output):
+        return FixtureVerification(
+            baseline_failed=False,
+            reference_passed=False,
+            ready=False,
+            baseline_output=baseline.output,
+            reference_output="",
+            incident_type="environment",
+            error="acceptance harness did not produce a test result at baseline",
+        )
+
+    reference = workspace.parent / f"{workspace.name}-reference"
+    shutil.rmtree(reference, ignore_errors=True)
+    try:
+        if not fixture.source_patch.strip():
+            raise RuntimeError("reference source patch is empty")
+        shutil.copytree(workspace, reference, symlinks=True)
+        _apply_patch(reference, fixture.source_patch, is_test_patch=False)
+        reference_outcome = _run_acceptance(
+            task, reference, fixture.test_patch, venv_python
+        )
+    except Exception as exc:
+        return FixtureVerification(
+            baseline_failed=True,
+            reference_passed=False,
+            ready=False,
+            baseline_output=baseline.output,
+            reference_output=f"[reference eval error: {exc}]",
+            incident_type="fixture",
+            error=f"reference patch could not be evaluated: {exc}",
+        )
+    finally:
+        shutil.rmtree(reference, ignore_errors=True)
+
+    if reference_outcome.passed:
+        return FixtureVerification(
+            baseline_failed=True,
+            reference_passed=True,
+            ready=True,
+            baseline_output=baseline.output,
+            reference_output=reference_outcome.output,
+        )
+
+    if reference_outcome.conflict:
+        incident = "fixture"
+        error = "hidden test patch conflicts with the pinned reference patch"
+    elif not _harness_ran(reference_outcome.output):
+        incident = "environment"
+        error = "acceptance harness did not produce a reference test result"
+    else:
+        incident = "fixture"
+        error = "pinned reference patch does not pass acceptance"
+    return FixtureVerification(
+        baseline_failed=True,
+        reference_passed=False,
+        ready=False,
+        baseline_output=baseline.output,
+        reference_output=reference_outcome.output,
+        incident_type=incident,
+        error=error,
+    )
+
+
 # ---------------------------------------------------------------------------
 # QQCode agent invocation
 # ---------------------------------------------------------------------------
@@ -812,17 +1049,7 @@ def _run_one(
     max_turns: int = 30,
 ) -> RunRecord:
     workspace = run_dir / "workspace"
-    base = RunRecord(
-        task_id=task["id"], category=task.get("category", "?"),
-        mode=mode_label, order=order, cycle=cycle,
-        agent_success=False, mode_used="", finish_reason="",
-        fastpath_attempted=False, fastpath_success=False,
-        turns_used=0, tokens_total=0, tokens_routing=0,
-        tokens_fastpath=0, tokens_fullagent=0, tokens_subagent=0,
-        model_calls=0, retried_calls=0,
-        duration_ms=0.0,
-        behavioral_complete=False, acceptance_output="",
-    )
+    base = _empty_run_record(task, mode_label, order, cycle)
 
     try:
         # Provision a fresh worktree
@@ -843,45 +1070,20 @@ def _run_one(
         return base
 
     if not execute:
-        # verify-fixtures: check that baseline test correctly FAILS (pre-fix state).
-        # Distinguish agent-irrelevant failures: environment crashes are incidents,
-        # not fixture failures.
-        try:
-            outcome = _run_acceptance(task, workspace, fixture.test_patch, venv_python)
-        except Exception as exc:
-            base.error = f"acceptance setup: {exc}"
-            base.incident_type = "environment"
-            return base
-
-        passed, out = outcome.passed, outcome.output
-        base.acceptance_output = _clip(out, 1200)
-        if outcome.conflict:
-            # This workspace is pristine — no agent touched it — so a patch that
-            # will not apply means the fixture's own test_patch is stale against
-            # its pinned base_commit. Apparatus, not a derivability verdict.
-            base.error = f"test_patch does not apply to base_commit: {out[:200]}"
-            base.incident_type = "environment"
-            return base
-        if passed:
-            base.behavioral_complete = False   # test passes pre-fix → fixture wrong
-            return base
-
-        pattern = task["fixture"].get("baseline_failure_pattern", "")
-        if pattern and re.search(pattern, out):
-            # The manifest is authoritative about what a correct baseline
-            # failure looks like. Some patterns deliberately accept
-            # ModuleNotFoundError / INTERNALERROR as the expected pre-fix
-            # symptom, so no heuristic may veto a pattern match.
-            base.behavioral_complete = True
-        elif not _harness_ran(out):
-            # No pytest result markers at all: the runner never got as far as
-            # executing tests (missing interpreter, unimportable conftest), so
-            # this is infrastructure, not an agent-relevant outcome.
-            base.incident_type = "environment"
-        elif not pattern:
-            # No pattern to satisfy; a non-zero exit with real test output is
-            # an acceptable baseline failure.
-            base.behavioral_complete = True
+        verification = _verify_fixture(task, workspace, fixture, venv_python)
+        base.baseline_failed = verification.baseline_failed
+        base.reference_passed = verification.reference_passed
+        base.preflight_ready = verification.ready
+        base.behavioral_complete = verification.ready
+        base.incident_type = verification.incident_type
+        base.error = verification.error
+        base.acceptance_output = _clip(
+            "[baseline]\n"
+            f"{verification.baseline_output}\n"
+            "[reference]\n"
+            f"{verification.reference_output}",
+            1200,
+        )
         return base
 
     # --- timed agent run ---
@@ -1034,6 +1236,29 @@ def _schedule(
 # ---------------------------------------------------------------------------
 
 
+def _fixture_preflight_summary(records: list[RunRecord]) -> dict[str, Any]:
+    """Summarize readiness without conflating it with agent completion."""
+    return {
+        "attempted": len(records),
+        "baseline_failed": sum(record.baseline_failed is True for record in records),
+        "reference_passed": sum(
+            record.reference_passed is True for record in records
+        ),
+        "ready": sum(record.preflight_ready is True for record in records),
+        "not_ready": [
+            {
+                "task_id": record.task_id,
+                "baseline_failed": record.baseline_failed,
+                "reference_passed": record.reference_passed,
+                "incident_type": record.incident_type,
+                "error": record.error,
+            }
+            for record in records
+            if record.preflight_ready is not True
+        ],
+    }
+
+
 def _routing_by_difficulty(records: list[RunRecord]) -> dict[str, dict[str, Any]]:
     """Separate routing decisions from behavioral completion by task difficulty.
 
@@ -1047,17 +1272,12 @@ def _routing_by_difficulty(records: list[RunRecord]) -> dict[str, dict[str, Any]
         "medium": "medium",
         "full_only": "complex",
     }
+    derivability = load_derivability()
     result: dict[str, dict[str, Any]] = {}
 
-    for difficulty in ("simple", "medium", "complex"):
-        matching = [
-            record
-            for record in records
-            if category_to_difficulty.get(record.category) == difficulty
-        ]
-        automatic = [record for record in matching if record.mode == "automatic"]
-        forced_full = [record for record in matching if record.mode == "full"]
-
+    def cohort_metrics(cohort: list[RunRecord]) -> dict[str, Any]:
+        automatic = [record for record in cohort if record.mode == "automatic"]
+        forced_full = [record for record in cohort if record.mode == "full"]
         fastpath = [
             record for record in automatic if record.mode_used == "fastpath"
         ]
@@ -1078,36 +1298,21 @@ def _routing_by_difficulty(records: list[RunRecord]) -> dict[str, dict[str, Any]
         routing_errors = [
             record for record in automatic if id(record) not in routed_ids
         ]
-
-        attempted = len(automatic)
-        clean_automatic = [
-            record for record in automatic if record.incident_type is None
-        ]
         completed = sum(record.behavioral_complete for record in automatic)
-        completed_clean = sum(
-            record.behavioral_complete for record in clean_automatic
-        )
         forced_full_completed = sum(
             record.behavioral_complete for record in forced_full
         )
-
-        result[difficulty] = {
-            "fastpath_eligible": difficulty != "complex",
-            "automatic_attempted": attempted,
-            "automatic_incidents": attempted - len(clean_automatic),
+        return {
+            "automatic_attempted": len(automatic),
             "fastpath_hits": len(fastpath),
-            "fastpath_hit_rate": len(fastpath) / attempted if attempted else None,
+            "fastpath_hit_rate": (
+                len(fastpath) / len(automatic) if automatic else None
+            ),
             "direct_fullagent": len(direct_fullagent),
             "fallback_fullagent": len(fallback_fullagent),
             "routing_errors": len(routing_errors),
             "completed": completed,
-            "completion_rate_all": completed / attempted if attempted else None,
-            "completed_clean": completed_clean,
-            "completion_rate_clean": (
-                completed_clean / len(clean_automatic)
-                if clean_automatic
-                else None
-            ),
+            "completion_rate": completed / len(automatic) if automatic else None,
             "completed_by_path": {
                 "fastpath": sum(record.behavioral_complete for record in fastpath),
                 "direct_fullagent": sum(
@@ -1118,13 +1323,63 @@ def _routing_by_difficulty(records: list[RunRecord]) -> dict[str, dict[str, Any]
                 ),
             },
             "forced_full_attempted": len(forced_full),
-            "forced_full_incidents": sum(
-                record.incident_type is not None for record in forced_full
-            ),
             "forced_full_completed": forced_full_completed,
-            "forced_full_completion_rate_all": (
+            "forced_full_completion_rate": (
                 forced_full_completed / len(forced_full) if forced_full else None
             ),
+        }
+
+    for difficulty in ("simple", "medium", "complex"):
+        matching = [
+            record
+            for record in records
+            if category_to_difficulty.get(record.category) == difficulty
+        ]
+        clean = [record for record in matching if record.incident_type is None]
+        measurable = [
+            record
+            for record in clean
+            if derivability.get(record.task_id, MEASURABLE_VERDICT)
+            == MEASURABLE_VERDICT
+        ]
+        all_metrics = cohort_metrics(matching)
+        clean_metrics = cohort_metrics(clean)
+        measurable_metrics = cohort_metrics(measurable)
+
+        result[difficulty] = {
+            "fastpath_eligible": difficulty != "complex",
+            # Flat fields are retained for existing report consumers. New
+            # analyses should select an explicit cohort below.
+            "automatic_attempted": all_metrics["automatic_attempted"],
+            "automatic_incidents": (
+                all_metrics["automatic_attempted"]
+                - clean_metrics["automatic_attempted"]
+            ),
+            "fastpath_hits": all_metrics["fastpath_hits"],
+            "fastpath_hit_rate": all_metrics["fastpath_hit_rate"],
+            "direct_fullagent": all_metrics["direct_fullagent"],
+            "fallback_fullagent": all_metrics["fallback_fullagent"],
+            "routing_errors": all_metrics["routing_errors"],
+            "completed": all_metrics["completed"],
+            "completion_rate_all": all_metrics["completion_rate"],
+            "completed_clean": clean_metrics["completed"],
+            "completion_rate_clean": clean_metrics["completion_rate"],
+            "completed_by_path": all_metrics["completed_by_path"],
+            "forced_full_attempted": all_metrics["forced_full_attempted"],
+            "forced_full_incidents": sum(
+                record.incident_type is not None
+                for record in matching
+                if record.mode == "full"
+            ),
+            "forced_full_completed": all_metrics["forced_full_completed"],
+            "forced_full_completion_rate_all": all_metrics[
+                "forced_full_completion_rate"
+            ],
+            "cohorts": {
+                "all": all_metrics,
+                "clean": clean_metrics,
+                "measurable": measurable_metrics,
+            },
         }
 
     return result
@@ -1182,9 +1437,11 @@ def _build_report(
         r for r in clean_full
         if audit.get(r.task_id, MEASURABLE_VERDICT) == MEASURABLE_VERDICT
     ]
+    preflight = [record for record in records if record.order == "preflight"]
 
     return {
         "config": config_meta,
+        "fixture_preflight": _fixture_preflight_summary(preflight),
         "derivability": {
             "measurable_tasks": len({r.task_id for r in measurable}),
             "excluded": excluded,
@@ -1258,6 +1515,7 @@ def _markdown(report: dict[str, Any]) -> str:
     d = report.get("derivability", {})
     by_difficulty = report.get("routing_by_difficulty", {})
     structured = report.get("structured_output", {})
+    preflight = report.get("fixture_preflight", {})
 
     def _format_rate(value: float | None) -> str:
         return "n/a" if value is None else f"{value:.3f}"
@@ -1265,6 +1523,21 @@ def _markdown(report: dict[str, Any]) -> str:
     lines = [
         "# QQCode Benchmark Report", "",
     ]
+    if preflight.get("attempted"):
+        lines += [
+            "## Fixture Preflight", "",
+            f"- Ready: {preflight['ready']}/{preflight['attempted']}",
+            f"- Baseline failed as required: {preflight['baseline_failed']}",
+            f"- Pinned reference passed: {preflight['reference_passed']}",
+            "",
+        ]
+        for row in preflight["not_ready"]:
+            lines.append(
+                f"- `{row['task_id']}` not ready: "
+                f"{row['incident_type'] or 'fixture'} — {row['error'] or 'unknown'}"
+            )
+        if preflight["not_ready"]:
+            lines.append("")
     if d:
         # Lead with the measurable rate: the all-fixtures rate below mixes in
         # fixtures a correct fix cannot pass, so reporting it first would
@@ -1300,6 +1573,43 @@ def _markdown(report: dict[str, Any]) -> str:
             "Complex (`full_only`) tasks are not FastPath-eligible and use the "
             "forced-FullAgent columns instead.",
             "",
+            "### Measurable clean cohort (headline)", "",
+            "Only incident-free fixtures whose acceptance is derivable from the "
+            "task statement appear in this table.",
+            "",
+            "| Difficulty | Auto | FastPath hits | Hit rate | FastPath completed | "
+            "Direct Full completed | Fallback completed | Auto completion | "
+            "Forced Full completion |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for difficulty in ("simple", "medium", "complex"):
+            row = by_difficulty[difficulty]
+            measurable = row["cohorts"]["measurable"]
+            by_path = measurable["completed_by_path"]
+            fastpath_result = (
+                f"{by_path['fastpath']}/{measurable['fastpath_hits']}"
+                if row["fastpath_eligible"]
+                else "n/a"
+            )
+            forced_result = (
+                f"{measurable['forced_full_completed']}/"
+                f"{measurable['forced_full_attempted']}"
+                if measurable["forced_full_attempted"]
+                else "n/a"
+            )
+            lines.append(
+                f"| {difficulty} | {measurable['automatic_attempted']} | "
+                f"{measurable['fastpath_hits']} | "
+                f"{_format_rate(measurable['fastpath_hit_rate'])} | "
+                f"{fastpath_result} | "
+                f"{by_path['direct_fullagent']}/{measurable['direct_fullagent']} | "
+                f"{by_path['fallback_fullagent']}/{measurable['fallback_fullagent']} | "
+                f"{measurable['completed']}/{measurable['automatic_attempted']} | "
+                f"{forced_result} |"
+            )
+        lines += [
+            "",
+            "### All scheduled runs (diagnostic)", "",
             "Each path cell is `hidden-acceptance completions / routed runs`; the "
             "total completion rate retains incidents and routing errors in its denominator.",
             "",
@@ -1375,12 +1685,7 @@ def _markdown(report: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _load_tasks(path: Path) -> list[dict[str, Any]]:
-    data = json.loads(path.read_text())
-    return list(data["tasks"])
-
-
-def main() -> int:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="QQCode AB/BA benchmark runner")
     parser.add_argument("--verify-fixtures", action="store_true",
                         help="Provision repos and verify baseline tests fail (no agent)")
@@ -1388,6 +1693,13 @@ def main() -> int:
                         help="Run full AB/BA experiment")
     parser.add_argument("--task", metavar="ID",
                         help="Run only this task id")
+    parser.add_argument(
+        "--exclude-task",
+        metavar="ID",
+        action="append",
+        default=[],
+        help="Explicitly exclude a fixture; repeat for multiple ids",
+    )
     parser.add_argument("--category", choices=["simple", "medium", "full_only"],
                         help="Run only tasks in this category")
     parser.add_argument("--only-measurable", action="store_true",
@@ -1406,15 +1718,33 @@ def main() -> int:
                         help="Run both AB/BA arms or one focused arm (default both)")
     parser.add_argument("--max-turns", type=int, default=30,
                         help="Full Agent turn cap passed to run_task (default 30)")
-    parser.add_argument("--tasks-file", default=str(TASKS_PATH),
-                        help="Path to real_tasks_v2.json")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--tasks-file",
+        default=str(TASKS_PATH),
+        help="Path to a task manifest or composed suite JSON",
+    )
+    args = parser.parse_args(argv)
+    if args.execute and (not args.provider or not args.model):
+        parser.error("--execute requires explicit --provider and --model")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
 
     if not args.verify_fixtures and not args.execute:
-        parser.print_help()
+        print("Specify --verify-fixtures or --execute (use --help for details).")
         return 0
 
-    tasks = _load_tasks(Path(args.tasks_file))
+    tasks, task_inputs = _load_task_bundle(Path(args.tasks_file))
+    known_task_ids = {task["id"] for task in tasks}
+    unknown_exclusions = sorted(set(args.exclude_task) - known_task_ids)
+    if unknown_exclusions:
+        print(f"Unknown --exclude-task id(s): {unknown_exclusions}")
+        return 1
+    if args.exclude_task:
+        excluded_ids = set(args.exclude_task)
+        tasks = [task for task in tasks if task["id"] not in excluded_ids]
     if args.task:
         tasks = [t for t in tasks if t["id"] == args.task]
         if not tasks:
@@ -1440,8 +1770,17 @@ def main() -> int:
     for t in tasks:
         print(f"  [{t.get('category','?'):10}] {t['id']}")
 
+    schedule = (
+        [(t, "automatic", "preflight", 1) for t in tasks]
+        if args.verify_fixtures
+        else _schedule(tasks, args.cycles, mode=args.mode)
+    )
+    if not schedule:
+        print(f"No tasks are compatible with --mode {args.mode}")
+        return 1
+
     # Output directory
-    ts = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    ts = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")
     run_kind = "verify" if args.verify_fixtures else (
         "abba" if args.mode == "both" else args.mode
     )
@@ -1457,6 +1796,75 @@ def main() -> int:
     config = Config.from_env()
     cache = RepoCache(cache_dir)
 
+    report_mode = "verify_fixtures" if args.verify_fixtures else (
+        "ab_ba" if args.mode == "both" else f"{args.mode}_only"
+    )
+    cfg_meta = {
+        "mode": report_mode,
+        # These are the exact values passed into run_task. Execute mode rejects
+        # an omitted provider/model before a result directory is created.
+        "model": args.model,
+        "provider": args.provider or config.default_provider,
+        "reasoning_effort": args.effort,
+        "cycles": args.cycles,
+        "scheduled_mode": args.mode,
+        "max_turns": args.max_turns,
+        "tasks": len(tasks),
+        "excluded_tasks": list(args.exclude_task),
+        "fixture_preflight_required": bool(args.execute),
+        "timestamp": ts,
+    }
+    schedule_receipt = [
+        {
+            "task_id": task["id"],
+            "mode": mode_label,
+            "order": order,
+            "cycle": cycle,
+        }
+        for task, mode_label, order, cycle in schedule
+    ]
+    invocation = (
+        list(sys.argv)
+        if argv is None
+        else [str(Path(__file__).relative_to(_PROJECT_ROOT)), *argv]
+    )
+    plan = build_plan(
+        batch_id=tag,
+        execute=args.execute,
+        config=cfg_meta,
+        schedule=schedule_receipt,
+        repo=_PROJECT_ROOT,
+        task_files=task_inputs,
+        derivability_path=DERIVABILITY_PATH,
+        argv=invocation,
+    )
+    plan_sha256 = canonical_digest(plan)
+    write_json_atomic(out_dir / "plan.json", plan)
+
+    records: list[RunRecord] = []
+
+    def flush_receipts() -> dict[str, object]:
+        runs_payload = {
+            "schema_version": 1,
+            "batch_id": tag,
+            "plan_sha256": plan_sha256,
+            "runs": [record.to_dict() for record in records],
+        }
+        write_json_atomic(out_dir / "runs.json", runs_payload)
+        receipt_audit = audit_receipts(
+            plan,
+            runs_payload,
+            source_post=capture_git_fingerprint(_PROJECT_ROOT),
+            current_inputs=[file_receipt(path) for path in task_inputs],
+            current_derivability=file_receipt(DERIVABILITY_PATH),
+        )
+        write_json_atomic(out_dir / "audit.json", receipt_audit)
+        return receipt_audit
+
+    # Leave an auditable incomplete receipt even if fixture fetching or setup
+    # fails before the first scheduled run starts.
+    receipt_audit = flush_receipts()
+
     print(f"\nResults: {out_dir}")
     print(f"Repo cache: {cache_dir}")
     print(f"Venv cache: {venv_cache}")
@@ -1470,34 +1878,59 @@ def main() -> int:
             print(f"  ✗ {task['id']}: {exc}")
             return 1
 
-    schedule = (
-        [(t, "automatic", "preflight", 1) for t in tasks]
-        if args.verify_fixtures
-        else _schedule(tasks, args.cycles, mode=args.mode)
-    )
-    if not schedule:
-        print(f"No tasks are compatible with --mode {args.mode}")
-        return 1
+    execution_preflight: dict[str, Any] | None = None
+    if args.execute:
+        print("\nRunning mandatory two-sided fixture preflight …")
+        preflight_records: list[RunRecord] = []
+        for seq, task in enumerate(tasks, 1):
+            tid = task["id"]
+            preflight_dir = out_dir / "preflight" / f"{seq:03d}-{tid}"
+            preflight_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                venv_python = _ensure_venv(task, venv_cache)
+                record = _run_one(
+                    task=task,
+                    fixture=fixtures[tid],
+                    mode_label="automatic",
+                    order="preflight",
+                    cycle=0,
+                    cache=cache,
+                    venv_python=venv_python,
+                    run_dir=preflight_dir,
+                    config=config,
+                    execute=False,
+                )
+            except Exception as exc:
+                record = _empty_run_record(task, "automatic", "preflight", 0)
+                record.error = f"preflight setup failed: {exc}"
+                record.incident_type = (
+                    "network" if _is_network_err(str(exc)) else "environment"
+                )
+                record.preflight_ready = False
+            preflight_records.append(record)
+            mark = "✓" if record.preflight_ready else "✗"
+            print(f"  {mark} {tid}")
+            if record.error:
+                print(f"    {record.error}")
+
+        execution_preflight = _fixture_preflight_summary(preflight_records)
+        write_json_atomic(
+            out_dir / "fixture_preflight.json",
+            {
+                "schema_version": 1,
+                "batch_id": tag,
+                "plan_sha256": plan_sha256,
+                "summary": execution_preflight,
+                "runs": [record.to_dict() for record in preflight_records],
+            },
+        )
+        if execution_preflight["ready"] != execution_preflight["attempted"]:
+            print(
+                "\nAborting before model calls: fixture preflight ready "
+                f"{execution_preflight['ready']}/{execution_preflight['attempted']}"
+            )
+            return 1
     print(f"\nScheduled {len(schedule)} runs\n")
-
-    report_mode = "verify_fixtures" if args.verify_fixtures else (
-        "ab_ba" if args.mode == "both" else f"{args.mode}_only"
-    )
-    cfg_meta = {
-        "mode": report_mode,
-        # Record only what was actually passed into run_task, so report
-        # provenance cannot drift from the request that was really sent.
-        "model": args.model,
-        "provider": args.provider or config.default_provider,
-        "reasoning_effort": args.effort,
-        "cycles": args.cycles,
-        "scheduled_mode": args.mode,
-        "max_turns": args.max_turns,
-        "tasks": len(tasks),
-        "timestamp": ts,
-    }
-
-    records: list[RunRecord] = []
     for seq, (task, mode_label, order, cycle) in enumerate(schedule, 1):
         tid = task["id"]
         print(f"[{seq:02d}/{len(schedule)}] {tid} mode={mode_label} order={order}", flush=True)
@@ -1536,18 +1969,27 @@ def main() -> int:
         if rec.error:
             print(f"  error: {rec.error}")
 
-        # Flush runs incrementally
-        runs_json = out_dir / "runs.json"
-        runs_json.write_text(json.dumps({"runs": [r.to_dict() for r in records]}, indent=2))
+        # Flush atomically after every trajectory. audit.json is expected to be
+        # incomplete until the final scheduled key has a receipt.
+        receipt_audit = flush_receipts()
 
     report = _build_report(records, cfg_meta)
-    (out_dir / "report.json").write_text(json.dumps(report, indent=2))
+    if execution_preflight is not None:
+        report["execution_preflight"] = execution_preflight
+    report["receipt_audit"] = receipt_audit
+    report["plan_sha256"] = plan_sha256
+    write_json_atomic(out_dir / "report.json", report)
     (out_dir / "report.md").write_text(_markdown(report))
 
     print(f"\nReport: {out_dir / 'report.md'}")
     if args.verify_fixtures:
         ok = sum(1 for r in records if r.behavioral_complete)
-        print(f"Fixtures verified: {ok}/{len(records)} (baseline correctly fails)")
+        print(
+            f"Fixtures ready: {ok}/{len(records)} "
+            "(baseline fails and reference passes)"
+        )
+        if ok != len(records):
+            return 1
     else:
         a = report["all_runs"]["automatic"]
         f = report["all_runs"]["full"]
@@ -1555,8 +1997,8 @@ def main() -> int:
               f"({a['behavioral_rate']:.0%} behavioral)")
         print(f"Full:      {f['behavioral_complete']}/{f['attempted']} "
               f"({f['behavioral_rate']:.0%} behavioral)")
-    return 0
+    return 0 if receipt_audit["status"] == "complete" else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "suite_id": "qqcode-real-coding-v3",
+  "difficulty_rubric": {
+    "simple": "A bounded local behavior change with one primary invariant.",
+    "medium": "Several behavior branches or one subsystem-level semantic change.",
+    "full_only": "A cross-cutting or representation-level invariant whose correctness requires multi-case reasoning; FastPath is not evaluated."
+  },
+  "task_files": [
+    "real_tasks_v2.json",
+    "real_tasks_expansion_v1.json"
+  ]
+}

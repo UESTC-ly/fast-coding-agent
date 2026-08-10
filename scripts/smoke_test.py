@@ -1,33 +1,24 @@
-"""Live smoke test against real provider endpoints.
+"""Configurable live smoke gate against one explicit provider/model pair.
 
-Verifies the M2 adapter layer and M3 routing path end to end with the two models
-the user pinned:
-
-- OpenAI  : gpt-5.6-luna
-- Anthropic: claude-sonnet-5
-
-Every tier is pinned to the same model per provider (`uniform_tiers`) so the two
-providers' numbers stay comparable — otherwise FAST would silently pick a cheaper
-model on one side and the token totals would mean different things.
+Every tier is pinned to the requested model (`uniform_tiers`), so the receipt
+cannot claim one model while a tier silently selects another.
 
 What this covers, and what it does not:
 
 covered      — credentials load, base_url routing, structured output round-trip,
                canonical stop_reason mapping, usage normalization, ledger
                accounting by phase, L1 classifier + L2 hard gate on live output.
-NOT covered  — hidden acceptance execution. `CommandGuard.ALLOW_LIST` has no
-               `sh`, so FastPath's acceptance hook cannot run yet (ledger risk
-               R7). This script therefore exercises routing and patch generation
-               only, and says so in its output rather than implying a full
-               three-condition pass.
+NOT covered  — repository provisioning, patch application, or hidden acceptance.
+               This gate exercises adapters, billing, and routing only.
 
 Usage:
-    .venv/bin/python scripts/smoke_test.py             # both providers
-    .venv/bin/python scripts/smoke_test.py anthropic   # one provider
+    .venv/bin/python scripts/smoke_test.py \
+        --provider anthropic --model claude-sonnet-5
 """
 
 from __future__ import annotations
 
+import argparse
 import sys
 import traceback
 from dataclasses import dataclass
@@ -48,11 +39,7 @@ from qqcode.models.protocol import (
 from qqcode.routing import RoutingDecision, route_task
 from qqcode.skills import SkillIndex
 
-# Models pinned by the user for this run.
-SMOKE_MODELS: dict[str, str] = {
-    "openai": "gpt-5.6-luna",
-    "anthropic": "claude-sonnet-5",
-}
+PROVIDERS = ("anthropic", "openai")
 
 PROBE_SPEC = OutputSpec(
     tool_name="report",
@@ -231,11 +218,32 @@ CHECKS = (
 )
 
 
-def run_provider(config: Config, provider: str) -> tuple[list[CheckResult], CostLedger]:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="QQCode live provider smoke gate")
+    parser.add_argument("--provider", required=True, choices=PROVIDERS)
+    parser.add_argument("--model", required=True, help="Exact model id for every tier")
+    parser.add_argument(
+        "--effort",
+        choices=("low", "medium", "high"),
+        default=None,
+        help="Reasoning effort forwarded to the provider adapter",
+    )
+    return parser.parse_args(argv)
+
+
+def run_provider(
+    config: Config,
+    provider: str,
+    model: str,
+    *,
+    reasoning_effort: str | None = None,
+) -> tuple[list[CheckResult], CostLedger]:
     """Run every check against one provider."""
-    model = SMOKE_MODELS[provider]
     client, ledger = build_client(
-        config, provider=provider, tier_models=uniform_tiers(model)
+        config,
+        provider=provider,
+        tier_models=uniform_tiers(model),
+        reasoning_effort=reasoning_effort,
     )
 
     results = []
@@ -247,50 +255,52 @@ def run_provider(config: Config, provider: str) -> tuple[list[CheckResult], Cost
     return results, ledger
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str] | None = None) -> int:
     """Run the smoke test; returns a process exit code."""
-    requested = argv[1:] or ["anthropic", "openai"]
-    unknown = [p for p in requested if p not in SMOKE_MODELS]
-    if unknown:
-        print(f"unknown provider(s): {unknown}; valid: {sorted(SMOKE_MODELS)}")
-        return 2
-
+    args = parse_args(argv)
     config = Config.from_env()
     all_ok = True
 
-    for provider in requested:
-        model = SMOKE_MODELS[provider]
-        print(f"\n{'=' * 68}\n{provider}  ·  {model}\n{'=' * 68}")
-
-        try:
-            results, ledger = run_provider(config, provider)
-        except Exception as exc:
-            print(f"  SETUP FAILED  {type(exc).__name__}: {exc}")
-            all_ok = False
-            continue
-
-        for r in results:
-            mark = "PASS" if r.ok else "FAIL"
-            print(f"  [{mark}] {r.name}")
-            for line in r.detail.splitlines():
-                print(f"         {line}")
-            all_ok = all_ok and r.ok
-
-        s = ledger.summary()
-        print(
-            f"\n  ledger: calls={s['calls']} retried={s['retried_calls']} "
-            f"in={s['total_input']} out={s['total_output']} "
-            f"cache_read={s['cache_read']} total={s['automatic_total']}"
+    print(f"\n{'=' * 68}\n{args.provider}  ·  {args.model}\n{'=' * 68}")
+    try:
+        results, ledger = run_provider(
+            config,
+            args.provider,
+            args.model,
+            reasoning_effort=args.effort,
         )
-        print(f"  by_phase: {s['by_phase']}")
+    except Exception as exc:
+        print(f"  SETUP FAILED  {type(exc).__name__}: {exc}")
+        return 1
+
+    for result in results:
+        mark = "PASS" if result.ok else "FAIL"
+        print(f"  [{mark}] {result.name}")
+        for line in result.detail.splitlines():
+            print(f"         {line}")
+        all_ok = all_ok and result.ok
+
+    summary = ledger.summary()
+    print(
+        f"\n  ledger: calls={summary['calls']} retried={summary['retried_calls']} "
+        f"in={summary['total_input']} out={summary['total_output']} "
+        f"cache_read={summary['cache_read']} total={summary['automatic_total']}"
+    )
+    print(f"  by_phase: {summary['by_phase']}")
+    contract_errors = int(summary.get("structured_output_errors", 0))
+    if contract_errors:
+        print(
+            "  [FAIL] structured-output contract gate: "
+            f"{contract_errors} recovered violation(s)"
+        )
+        all_ok = False
 
     print(
-        "\nNOTE: hidden acceptance execution is NOT covered — CommandGuard has no "
-        "`sh`, so FastPath's acceptance hook cannot run (ledger risk R7).\n"
+        "\nNOTE: repository provisioning and hidden acceptance are NOT covered.\n"
         "This run verifies adapters, billing, and routing only."
     )
     return 0 if all_ok else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main(sys.argv[1:]))

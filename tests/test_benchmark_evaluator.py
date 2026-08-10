@@ -15,6 +15,8 @@ that most needs to be visible was the one being silently scored as incapacity.
 from __future__ import annotations
 
 import importlib.util
+import json
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,6 +42,179 @@ def _load_benchmark_module() -> Any:
 
 
 bench = _load_benchmark_module()
+
+
+class TestBenchmarkEntryPointReceipts:
+    def test_composed_suite_loads_manifests_without_copying_tasks(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "base.json").write_text(
+            '{"tasks": [{"id": "base", "category": "simple"}]}'
+        )
+        (tmp_path / "extra.json").write_text(
+            '{"tasks": [{"id": "extra", "category": "full_only"}]}'
+        )
+        suite = tmp_path / "suite.json"
+        suite.write_text('{"task_files": ["base.json", "extra.json"]}')
+
+        tasks, inputs = bench._load_task_bundle(suite)
+
+        assert [task["id"] for task in tasks] == ["base", "extra"]
+        assert inputs == [
+            suite.absolute(),
+            (tmp_path / "base.json").absolute(),
+            (tmp_path / "extra.json").absolute(),
+        ]
+
+    def test_execute_requires_explicit_provider_and_model(self) -> None:
+        with pytest.raises(SystemExit):
+            bench._parse_args(["--execute"])
+        with pytest.raises(SystemExit):
+            bench._parse_args(["--execute", "--provider", "openai"])
+
+        args = bench._parse_args(
+            [
+                "--execute",
+                "--provider",
+                "openai",
+                "--model",
+                "model-x",
+            ]
+        )
+
+        assert args.provider == "openai"
+        assert args.model == "model-x"
+
+    def test_preflight_writes_complete_plan_runs_and_audit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tasks_file = tmp_path / "tasks.json"
+        tasks_file.write_text(
+            '{"tasks": [{"id": "alpha", "category": "simple", '
+            '"fixture": {}}]}'
+        )
+        derivability = tmp_path / "derivability.json"
+        derivability.write_text(
+            '{"verdicts": {"alpha": {"verdict": "derivable"}}}'
+        )
+        monkeypatch.setattr(bench, "RESULTS_ROOT", tmp_path / "results")
+        monkeypatch.setattr(bench, "REPO_CACHE_DIR", tmp_path / "repos")
+        monkeypatch.setattr(bench, "VENV_CACHE_DIR", tmp_path / "venvs")
+        monkeypatch.setattr(bench, "DERIVABILITY_PATH", derivability)
+        monkeypatch.setattr(
+            bench.Config,
+            "from_env",
+            lambda: SimpleNamespace(default_provider="openai"),
+        )
+        monkeypatch.setattr(
+            bench,
+            "_fetch_fixture",
+            lambda *_args, **_kwargs: bench.FixtureMaterial("", "patch", "fix"),
+        )
+        monkeypatch.setattr(bench, "_ensure_venv", lambda *_args: Path(sys.executable))
+
+        def fake_run_one(**_kwargs: Any) -> Any:
+            record = _record()
+            record.task_id = "alpha"
+            record.order = "preflight"
+            record.agent_success = False
+            record.mode_used = ""
+            record.finish_reason = ""
+            record.tokens_total = 0
+            record.fastpath_attempted = False
+            record.fastpath_success = False
+            record.behavioral_complete = True
+            record.baseline_failed = True
+            record.reference_passed = True
+            record.preflight_ready = True
+            return record
+
+        monkeypatch.setattr(bench, "_run_one", fake_run_one)
+
+        code = bench.main(
+            ["--verify-fixtures", "--tasks-file", str(tasks_file)]
+        )
+
+        assert code == 0
+        result_dir = next((tmp_path / "results").iterdir())
+        plan = json.loads((result_dir / "plan.json").read_text())
+        runs = json.loads((result_dir / "runs.json").read_text())
+        audit = json.loads((result_dir / "audit.json").read_text())
+        report = json.loads((result_dir / "report.json").read_text())
+        assert plan["schedule"][0]["key"] == "alpha:automatic:preflight:1"
+        assert runs["plan_sha256"] == bench.canonical_digest(plan)
+        assert audit["status"] == "complete"
+        assert report["fixture_preflight"] == {
+            "attempted": 1,
+            "baseline_failed": 1,
+            "reference_passed": 1,
+            "ready": 1,
+            "not_ready": [],
+        }
+
+    def test_execute_aborts_before_model_run_when_fixture_is_not_ready(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        tasks_file = tmp_path / "tasks.json"
+        tasks_file.write_text(
+            '{"tasks": [{"id": "alpha", "category": "simple", '
+            '"fixture": {}}]}'
+        )
+        derivability = tmp_path / "derivability.json"
+        derivability.write_text(
+            '{"verdicts": {"alpha": {"verdict": "derivable"}}}'
+        )
+        monkeypatch.setattr(bench, "RESULTS_ROOT", tmp_path / "results")
+        monkeypatch.setattr(bench, "REPO_CACHE_DIR", tmp_path / "repos")
+        monkeypatch.setattr(bench, "VENV_CACHE_DIR", tmp_path / "venvs")
+        monkeypatch.setattr(bench, "DERIVABILITY_PATH", derivability)
+        monkeypatch.setattr(
+            bench.Config,
+            "from_env",
+            lambda: SimpleNamespace(default_provider="openai"),
+        )
+        monkeypatch.setattr(
+            bench,
+            "_fetch_fixture",
+            lambda *_args, **_kwargs: bench.FixtureMaterial("", "patch", "fix"),
+        )
+        monkeypatch.setattr(bench, "_ensure_venv", lambda *_args: Path(sys.executable))
+        model_runs: list[str] = []
+
+        def fake_run_one(**kwargs: Any) -> Any:
+            if kwargs["execute"]:
+                model_runs.append(kwargs["task"]["id"])
+                raise AssertionError("model run must be gated by preflight")
+            record = bench._empty_run_record(
+                kwargs["task"], "automatic", "preflight", 0
+            )
+            record.baseline_failed = True
+            record.reference_passed = False
+            record.preflight_ready = False
+            record.incident_type = "fixture"
+            record.error = "reference did not pass"
+            return record
+
+        monkeypatch.setattr(bench, "_run_one", fake_run_one)
+
+        code = bench.main(
+            [
+                "--execute",
+                "--provider",
+                "openai",
+                "--model",
+                "model-x",
+                "--tasks-file",
+                str(tasks_file),
+            ]
+        )
+
+        assert code == 1
+        assert model_runs == []
+        result_dir = next((tmp_path / "results").iterdir())
+        receipt = json.loads((result_dir / "fixture_preflight.json").read_text())
+        assert receipt["summary"]["ready"] == 0
+        assert receipt["summary"]["not_ready"][0]["task_id"] == "alpha"
 
 
 class TestAgentExceptionAttribution:
@@ -577,6 +752,205 @@ class TestFocusedScheduling:
         markdown = bench._markdown(report)
         assert "| simple | 3 | 1/1 | 1/1 | 0/1 | 0 | 0 | 2 | 0.667 | n/a |" in markdown
         assert "| complex | 0 | n/a | 0/0 | 0/0 | 0 | 0 | 0 | n/a | 1/1 |" in markdown
+
+    def test_difficulty_report_separates_all_clean_and_measurable_cohorts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        completed = _record()
+        completed.task_id = "derivable-complete"
+        completed.behavioral_complete = True
+
+        excluded = _record()
+        excluded.task_id = "not-derivable"
+        excluded.mode_used = "fullagent"
+        excluded.fastpath_attempted = False
+        excluded.fastpath_success = False
+
+        incident = _record()
+        incident.task_id = "derivable-incident"
+        incident.mode_used = "error"
+        incident.fastpath_attempted = False
+        incident.fastpath_success = False
+        incident.incident_type = "provider"
+
+        monkeypatch.setattr(
+            bench,
+            "load_derivability",
+            lambda _path=None: {
+                "derivable-complete": "derivable",
+                "not-derivable": "not_derivable",
+                "derivable-incident": "derivable",
+            },
+        )
+
+        row = bench._build_report([completed, excluded, incident], {})[
+            "routing_by_difficulty"
+        ]["simple"]
+
+        assert row["cohorts"]["all"]["automatic_attempted"] == 3
+        assert row["cohorts"]["clean"]["automatic_attempted"] == 2
+        assert row["cohorts"]["measurable"]["automatic_attempted"] == 1
+        assert row["cohorts"]["measurable"]["completed"] == 1
+        assert row["cohorts"]["measurable"]["completed_by_path"] == {
+            "fastpath": 1,
+            "direct_fullagent": 0,
+            "fallback_fullagent": 0,
+        }
+        assert (
+            "| simple | 1 | 1 | 1.000 | 1/1 | 0/0 | 0/0 | 1/1 | n/a |"
+            in bench._markdown(
+                bench._build_report([completed, excluded, incident], {})
+            )
+        )
+
+
+class TestTwoSidedFixturePreflight:
+    SOURCE_PATCH = """\
+diff --git a/answer.txt b/answer.txt
+--- a/answer.txt
++++ b/answer.txt
+@@ -1 +1 @@
+-baseline
++fixed
+"""
+
+    @staticmethod
+    def _task() -> dict[str, Any]:
+        return {"id": "fixture-probe", "fixture": {}}
+
+    def test_ready_requires_baseline_failure_and_reference_pass(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        (workspace / "answer.txt").write_text("baseline\n")
+
+        def fake_acceptance(
+            _task: dict[str, Any], candidate: Path, _patch: str, _python: Path
+        ) -> Any:
+            if (candidate / "answer.txt").read_text() == "fixed\n":
+                return bench.AcceptanceOutcome(passed=True, output="1 passed")
+            return bench.AcceptanceOutcome(
+                passed=False,
+                output="FAILED tests/test_answer.py::test_answer\n1 failed",
+            )
+
+        monkeypatch.setattr(bench, "_run_acceptance", fake_acceptance)
+        fixture = bench.FixtureMaterial(
+            test_patch="",
+            source_patch=self.SOURCE_PATCH,
+            agent_statement="fix answer",
+        )
+
+        got = bench._verify_fixture(
+            self._task(), workspace, fixture, Path(sys.executable)
+        )
+
+        assert got.baseline_failed is True
+        assert got.reference_passed is True
+        assert got.ready is True
+        assert got.incident_type is None
+
+    def test_reference_failure_blocks_fixture_even_when_baseline_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        (workspace / "answer.txt").write_text("baseline\n")
+        monkeypatch.setattr(
+            bench,
+            "_run_acceptance",
+            lambda *_args, **_kwargs: bench.AcceptanceOutcome(
+                passed=False,
+                output="FAILED tests/test_answer.py::test_answer\n1 failed",
+            ),
+        )
+        fixture = bench.FixtureMaterial(
+            test_patch="",
+            source_patch=self.SOURCE_PATCH,
+            agent_statement="fix answer",
+        )
+
+        got = bench._verify_fixture(
+            self._task(), workspace, fixture, Path(sys.executable)
+        )
+
+        assert got.baseline_failed is True
+        assert got.reference_passed is False
+        assert got.ready is False
+        assert got.incident_type == "fixture"
+
+
+class TestUpstreamReferencePatch:
+    def test_reference_source_patch_excludes_hidden_test_changes(
+        self, tmp_path: Path
+    ) -> None:
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "tests").mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "config", "user.name", "Benchmark Test"], cwd=repo, check=True
+        )
+        subprocess.run(
+            ["git", "config", "user.email", "benchmark@example.invalid"],
+            cwd=repo,
+            check=True,
+        )
+        (repo / "src" / "code.py").write_text("VALUE = 1\n")
+        (repo / "tests" / "test_code.py").write_text("assert VALUE == 1\n")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+        base = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        (repo / "src" / "code.py").write_text("VALUE = 2\n")
+        (repo / "tests" / "test_code.py").write_text("assert VALUE == 2\n")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "fix"], cwd=repo, check=True)
+        fix = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+        def diff(*paths: str) -> str:
+            return subprocess.run(
+                ["git", "diff", "--binary", base, fix, "--", *paths],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+
+        task = {
+            "id": "upstream",
+            "repository_url": "unused",
+            "base_commit": base,
+            "allowed_paths": ["src/code.py"],
+            "source_statement": "change value",
+            "fixture": {
+                "type": "upstream_commit",
+                "fix_commit": fix,
+                "test_paths": ["tests/test_code.py"],
+                "source_patch_sha256": bench._sha256(diff()),
+                "test_patch_sha256": bench._sha256(diff("tests/test_code.py")),
+            },
+        }
+
+        material = bench._fetch_upstream_commit(
+            task, SimpleNamespace(ensure=lambda *_args: repo)
+        )
+
+        assert "src/code.py" in material.source_patch
+        assert "tests/test_code.py" not in material.source_patch
+        assert "tests/test_code.py" in material.test_patch
 
 
 class TestTraceDiagnostics:

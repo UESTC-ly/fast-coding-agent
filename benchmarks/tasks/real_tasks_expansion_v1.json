@@ -1,0 +1,246 @@
+{
+  "schema_version": 1,
+  "suite_id": "qqcode-real-coding-expansion-v1",
+  "source_revision": "princeton-nlp/SWE-bench_Lite@6ec7bb89b9342f664a54a6e0a6ea6501d3437cc2",
+  "tasks": [
+    {
+      "id": "pytest-changed-cwd-failure-path",
+      "category": "simple",
+      "repository_url": "https://github.com/pytest-dev/pytest.git",
+      "base_commit": "56bf819c2f4eaf8b36bd8c42c06bb59d5a3bfc0f",
+      "source_url": "https://github.com/pytest-dev/pytest/pull/7220",
+      "source_statement": "Keep a test failure's displayed file path correct when a fixture changes the current working directory.",
+      "allowed_paths": [
+        "src/_pytest/nodes.py"
+      ],
+      "acceptance_command": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q",
+        "testing/test_nodes.py::test_failure_with_changed_cwd"
+      ],
+      "prepare_commands": [
+        [
+          "{python}",
+          "setup.py",
+          "--version"
+        ]
+      ],
+      "fixture": {
+        "type": "swebench_lite",
+        "dataset_id": "princeton-nlp/SWE-bench_Lite",
+        "revision": "6ec7bb89b9342f664a54a6e0a6ea6501d3437cc2",
+        "config": "default",
+        "split": "test",
+        "row_index": 177,
+        "instance_id": "pytest-dev__pytest-7220",
+        "baseline_failure_pattern": "(?:[1-9][0-9]* failed|FAILED .+)",
+        "source_patch_sha256": "a8ce7c334bfe6a30f80b6b547c9b1e3ead886b643bf9ab340f8165cd10bef878",
+        "test_patch_sha256": "adc9066a2d467a6190edaf765b1843ed03011dacfd7bc48732cdfdf1e8d67760",
+        "runtime_key": "python39-pytest-6.0-wcwidth",
+        "runtime_python": "3.9",
+        "runtime_packages": [
+          "pytest==6.2.5",
+          "attrs==21.4.0",
+          "iniconfig==1.1.1",
+          "more-itertools==8.14.0",
+          "packaging==21.3",
+          "pluggy==0.13.1",
+          "py==1.11.0",
+          "toml==0.10.2",
+          "setuptools==65.5.1",
+          "setuptools-scm==6.4.2",
+          "tomli==2.0.2",
+          "wheel==0.45.1",
+          "wcwidth==0.2.13"
+        ],
+        "runtime_environment": {
+          "SETUPTOOLS_SCM_PRETEND_VERSION": "6.2.5"
+        }
+      }
+    },
+    {
+      "id": "django-formset-nonform-css-class",
+      "category": "medium",
+      "repository_url": "https://github.com/django/django.git",
+      "base_commit": "7f33c1e22dbc34a7afae7967783725b10f1f13b1",
+      "source_url": "https://github.com/django/django/pull/14608",
+      "source_statement": "Add the nonform CSS class to FormSet non-form errors, including validation-limit and custom clean errors.",
+      "allowed_paths": [
+        "django/forms/formsets.py"
+      ],
+      "acceptance_command": [
+        "{python}",
+        "tests/runtests.py",
+        "forms_tests.tests.test_formsets.FormsFormsetTestCase.test_formset_validate_max_flag",
+        "forms_tests.tests.test_formsets.FormsFormsetTestCase.test_formset_validate_min_flag",
+        "forms_tests.tests.test_formsets.FormsFormsetTestCase.test_non_form_errors",
+        "admin_views.tests.AdminViewListEditable.test_non_form_errors_is_errorlist"
+      ],
+      "fixture": {
+        "type": "swebench_lite",
+        "dataset_id": "princeton-nlp/SWE-bench_Lite",
+        "revision": "6ec7bb89b9342f664a54a6e0a6ea6501d3437cc2",
+        "config": "default",
+        "split": "test",
+        "row_index": 75,
+        "instance_id": "django__django-14608",
+        "baseline_failure_pattern": "(?:FAILED|failures=[1-9][0-9]*)",
+        "source_patch_sha256": "cbc3f2704cd4eb268f81bb96c2c7af7ccbc72ba7929a2624dc055bc06eaccf71",
+        "test_patch_sha256": "44da3f8270178029a8069bb1a08da9a76f96884e5a76cb88c564b48b48a98b0f",
+        "runtime_key": "django-4.0-py39",
+        "runtime_python": "3.9",
+        "runtime_packages": [
+          "asgiref==3.4.1",
+          "pytz==2021.3",
+          "sqlparse==0.4.2",
+          "tblib==1.7.0"
+        ],
+        "runtime_environment": {}
+      }
+    },
+    {
+      "id": "pytest-unroll-all-assertion",
+      "category": "full_only",
+      "repository_url": "https://github.com/pytest-dev/pytest.git",
+      "base_commit": "10ca84ffc56c2dd2d9dc4bd71b7b898e083500cd",
+      "source_url": "https://github.com/pytest-dev/pytest/pull/5103",
+      "source_statement": "Improve assertion reports for all() over a generator or list comprehension by showing the failing predicate element.",
+      "allowed_paths": [
+        "src/_pytest/assertion/rewrite.py"
+      ],
+      "acceptance_command": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q",
+        "testing/test_assertrewrite.py::TestAssertionRewrite::test_unroll_expression"
+      ],
+      "prepare_commands": [
+        [
+          "{python}",
+          "setup.py",
+          "--version"
+        ]
+      ],
+      "fixture": {
+        "type": "swebench_lite",
+        "dataset_id": "princeton-nlp/SWE-bench_Lite",
+        "revision": "6ec7bb89b9342f664a54a6e0a6ea6501d3437cc2",
+        "config": "default",
+        "split": "test",
+        "row_index": 169,
+        "instance_id": "pytest-dev__pytest-5103",
+        "baseline_failure_pattern": "(?:[1-9][0-9]* failed|FAILED .+)",
+        "source_patch_sha256": "5b621eb0099e1e4eeb2bcb42f24a48b15b540e46fe23403475890578f546680c",
+        "test_patch_sha256": "89740f6cb7127fc954eb9fa2a84e7b6df26e77f18b76bf96b50db5bfb0ba5c86",
+        "runtime_key": "python39-pytest-4.5",
+        "runtime_python": "3.9",
+        "runtime_packages": [
+          "pytest==6.2.5",
+          "attrs==21.4.0",
+          "iniconfig==1.1.1",
+          "more-itertools==8.14.0",
+          "packaging==21.3",
+          "pluggy==0.13.1",
+          "py==1.11.0",
+          "toml==0.10.2",
+          "setuptools==65.5.1",
+          "setuptools-scm==6.4.2",
+          "tomli==2.0.2",
+          "wheel==0.45.1",
+          "atomicwrites==1.4.0",
+          "six==1.16.0",
+          "wcwidth==0.2.13"
+        ],
+        "runtime_environment": {
+          "SETUPTOOLS_SCM_PRETEND_VERSION": "6.2.5"
+        }
+      }
+    },
+    {
+      "id": "django-validationerror-equality-hash",
+      "category": "full_only",
+      "repository_url": "https://github.com/django/django.git",
+      "base_commit": "16218c20606d8cd89c5393970c83da04598a3e04",
+      "source_url": "https://github.com/django/django/pull/13220",
+      "source_statement": "Make identically constructed ValidationError objects equal and hash consistently, independent of nested error ordering.",
+      "allowed_paths": [
+        "django/core/exceptions.py"
+      ],
+      "acceptance_command": [
+        "{python}",
+        "tests/runtests.py",
+        "test_exceptions.test_validation_error.TestValidationError.test_eq",
+        "test_exceptions.test_validation_error.TestValidationError.test_eq_nested",
+        "test_exceptions.test_validation_error.TestValidationError.test_hash",
+        "test_exceptions.test_validation_error.TestValidationError.test_hash_nested"
+      ],
+      "fixture": {
+        "type": "swebench_lite",
+        "dataset_id": "princeton-nlp/SWE-bench_Lite",
+        "revision": "6ec7bb89b9342f664a54a6e0a6ea6501d3437cc2",
+        "config": "default",
+        "split": "test",
+        "row_index": 49,
+        "instance_id": "django__django-13220",
+        "baseline_failure_pattern": "(?:FAILED|failures=[1-9][0-9]*)",
+        "source_patch_sha256": "9d9ec8f21fbf76f4a16e80ce6659bf047bb6fd60b0c409a11d69a045893d9d51",
+        "test_patch_sha256": "541bba7b5f2988285b43277cc0d3ee482d6d34b4426c221c96f1ea9a5fff7321",
+        "runtime_key": "django-3.2-py39",
+        "runtime_python": "3.9",
+        "runtime_packages": [
+          "asgiref==3.3.4",
+          "pytz==2021.3",
+          "sqlparse==0.4.2",
+          "tblib==1.7.0"
+        ],
+        "runtime_environment": {}
+      }
+    },
+    {
+      "id": "pylint-punctuation-note-tag",
+      "category": "simple",
+      "repository_url": "https://github.com/pylint-dev/pylint.git",
+      "base_commit": "182cc539b8154c0710fcea7e522267e42eba8899",
+      "source_url": "https://github.com/pylint-dev/pylint/pull/5859",
+      "source_statement": "Make --notes recognize note tags made entirely of punctuation, such as ???, and emit the normal fixme warning.",
+      "allowed_paths": [
+        "pylint/checkers/misc.py"
+      ],
+      "acceptance_command": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q",
+        "tests/checkers/unittest_misc.py::TestFixme::test_non_alphanumeric_codetag"
+      ],
+      "fixture": {
+        "type": "swebench_lite",
+        "dataset_id": "princeton-nlp/SWE-bench_Lite",
+        "revision": "6ec7bb89b9342f664a54a6e0a6ea6501d3437cc2",
+        "config": "default",
+        "split": "test",
+        "row_index": 161,
+        "instance_id": "pylint-dev__pylint-5859",
+        "baseline_failure_pattern": "(?:[1-9][0-9]* failed|FAILED .+)",
+        "source_patch_sha256": "e7ec647093f251ba84dc511728af0ac5e7afafb0206bc826c343922d7afccebb",
+        "test_patch_sha256": "fe4a17f367335844b29ea0b9b4a7cea04bd17435c5ff0911a22ceb550dc9ecb6",
+        "runtime_key": "pylint-2.13-py39",
+        "runtime_python": "3.9",
+        "runtime_packages": [
+          "pytest==7.0.1",
+          "astroid==2.9.3",
+          "dill==0.3.4",
+          "platformdirs==2.5.1",
+          "isort==5.10.1",
+          "mccabe==0.6.1",
+          "toml==0.10.2",
+          "typing-extensions==4.1.1"
+        ],
+        "runtime_environment": {}
+      }
+    }
+  ]
+}

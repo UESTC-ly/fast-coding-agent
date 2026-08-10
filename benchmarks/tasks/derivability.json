@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "audited_at": "2026-08-06",
-  "method": "Offline audit. For each task, the hidden assertion was read from the upstream commit that introduced the test (local bare-repo cache, zero network) and compared against the source_statement the agent is shown. Verdicts are about DERIVABILITY, not difficulty: can a competent engineer, given only the statement, produce a fix the hidden test accepts?",
+  "audited_at": "2026-08-10",
+  "method": "For each task, the pinned hidden test patch is compared against the source_statement the agent is shown. A derivable verdict requires that the asserted behavior follows from that statement; fixture readiness is checked separately with baseline-fail/reference-pass preflight. Verdicts are about DERIVABILITY, not difficulty.",
   "verdicts_meaning": {
     "derivable": "The assertion follows from the statement. Counts toward behavioral_rate.",
     "not_derivable": "The assertion demands a literal, magic number, or direction the statement never supplies, so a legitimate fix can score 0. Excluded from behavioral_rate.",
@@ -69,6 +69,26 @@
     "pytest-assertion-rewrite-number-docstring": {
       "verdict": "unverified",
       "note": "Assertion not readable offline: the commit introducing the test is absent from the 12-commit pytest bare-repo cache. Needs network to audit."
+    },
+    "pytest-changed-cwd-failure-path": {
+      "verdict": "not_derivable",
+      "note": "The issue asks for a path that remains relative to the original invocation directory, while the hidden assertion requires the absolute path str(p). Both can be correct editor-resolvable fixes, so the hidden literal does not follow from the statement. The fixture itself passed two-sided preflight."
+    },
+    "django-formset-nonform-css-class": {
+      "verdict": "derivable",
+      "note": "The hidden assertions require ErrorList rendering with the nonform CSS class for max/min validation, custom clean errors, and admin formsets. Those are the exact branches named by the statement. Two-sided preflight passed."
+    },
+    "pytest-unroll-all-assertion": {
+      "verdict": "derivable",
+      "note": "The hidden assertion requires the report to expose the first failing generator element as '0 == 1', which follows from the statement's request to show the failing predicate element. Two-sided preflight passed."
+    },
+    "django-validationerror-equality-hash": {
+      "verdict": "derivable",
+      "note": "The hidden equality and hash cases cover identically constructed scalar, dict, list, nested, code, and params variants with reordered errors. Those invariants are all stated explicitly. Two-sided preflight passed."
+    },
+    "pylint-punctuation-note-tag": {
+      "verdict": "derivable",
+      "note": "The hidden test configures notes=['???'] and requires the normal fixme message for a #??? line, exactly matching the statement. Two-sided preflight passed."
     }
   }
 }
