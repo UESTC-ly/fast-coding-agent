@@ -1,14 +1,19 @@
-# QQCode v4 任务集报告
+# QQCode v4 任务集退役报告
 
-报告日期：2026-08-10  
-默认任务集：[qqcode_suite_v4.json](../benchmarks/tasks/qqcode_suite_v4.json)  
-可推导性审计：[derivability.json](../benchmarks/tasks/derivability.json)  
+报告日期：2026-08-10
+
+实现中的旧默认任务集：[qqcode_suite_v4.json](../benchmarks/tasks/qqcode_suite_v4.json)
+
+可推导性审计：[derivability.json](../benchmarks/tasks/derivability.json)
+
 任务集版本：`qqcode-real-coding-v4`
+
+生命周期：**retired；禁止新的模型运行**
 
 ## 1. 结论
 
-v4 任务集共有 20 个真实代码修改任务。其中 19 个任务的隐藏验收可以从 Agent 可见题面推导，
-18 个任务同时通过了双向 fixture 预检，可以进入下一轮模型实验。
+v4 任务集共有 20 个真实代码修改任务。其中 19 个任务曾被审计为隐藏验收可从 Agent 可见题面
+推导，18 个任务曾通过双向 fixture 预检。这些是历史构造和预检事实，不再构成运行授权。
 
 这 18 个候选的构成为：
 
@@ -16,16 +21,18 @@ v4 任务集共有 20 个真实代码修改任务。其中 19 个任务的隐藏
 - 中等任务 6 个；
 - 复杂 / `full_only` 任务 5 个。
 
-简单和中等任务共 13 个，允许 Automatic 路由根据适用性选择 FastPath 或直接 FullAgent；
-不要求全部命中 FastPath。5 个 `full_only` 任务直接使用 FullAgent，FastPath 指标记为“不适用”。
-三种完成路径——FastPath 直接完成、直接 FullAgent 完成、FullAgent 兜底完成——只要隐藏
-acceptance 通过，都计为任务完成。
+用户已决定彻底放弃这套任务集，不再逐题修订、扩样或继续 57-run 矩阵。原因是它不足以把
+FastPath 路由效果与题面、hidden acceptance、runtime 和真实大仓库 fixture 风险可靠分离；继续
+在已观察结果后改题还会增加选择偏差。
 
-对这套 v4 18-task 候选集，当前只有 fixture 可用性证据，尚未运行全量模型 trajectory。
-历史窄样本的模型结果另行冻结，不能外推到 v4。因此，本报告不能给出 v4 任务集的 FastPath
-命中率、各路径完成数或简单/中等/复杂任务完成率。
+2026-08-10 的正式尝试只留下一个 0/57 批次和一个 3/57 批次，两者 audit 都是
+`incomplete`。因此 v4 不存在可报告的完成率、FastPath 命中率或 AB 差异。历史窄样本另行冻结，
+也不能外推到 v4。
 
-## 2. 任务集规模
+新的实验设计见 [FastPath 有效性验证方案](FASTPATH_EFFECTIVENESS_TEST_PLAN.md)，不会复用本页
+任何任务、题面、reference patch 或 acceptance。
+
+## 2. 退役时的任务集规模
 
 | 指标 | 数量 | 说明 |
 | --- | ---: | --- |
@@ -35,12 +42,12 @@ acceptance 通过，都计为任务完成。
 | 已确认 Ready | 18 | baseline 失败且 pinned reference 通过 |
 | 环境 Not ready | 1 | `click-borrowed-pager-stdout` |
 | v4 修复任务 | 7 | 使用新 ID 替换有测量缺陷的旧定义 |
-| Automatic 候选 | 13 | 7 个简单任务 + 6 个中等任务 |
-| `full_only` 候选 | 5 | 直接运行 FullAgent |
+| 退役前 Automatic 候选 | 13 | 7 个简单任务 + 6 个中等任务 |
+| 退役前 `full_only` 候选 | 5 | 原计划直接运行 FullAgent |
 
 ### 2.1 难度分布
 
-| 难度 | 全部 | 可推导 | 可进入模型实验 |
+| 难度 | 全部 | 可推导 | 退役前 Ready |
 | --- | ---: | ---: | ---: |
 | 简单 | 8 | 7 | 7 |
 | 中等 | 7 | 7 | 6 |
@@ -62,10 +69,10 @@ acceptance 通过，都计为任务完成。
 `real_tasks_v2.json` 是指向 `claude-engineer` 项目的 symlink，v4 保持它只读。所有修订都通过
 本仓 suite 的 replacement 层完成，没有回写共享任务清单。
 
-## 3. 完整任务清单
+## 3. 退役任务完整清单
 
-表中的“实验路径”表示允许的路径，不是预测结果。Automatic 任务可以命中 FastPath，也可以
-直接路由到 FullAgent；`full_only` 不参与 FastPath 命中率分母。
+表中的“实验路径”只表示退役前的计划路径，不是预测结果，也不是新的运行授权。当时 Automatic
+任务可以命中 FastPath 或直接路由到 FullAgent；`full_only` 不参与 FastPath 命中率分母。
 
 | # | 任务 ID | 难度 | 仓库 | Fixture 来源 | 可推导性 | Fixture 预检 | 实验路径 | v4 修复 |
 | ---: | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -115,7 +122,7 @@ acceptance 通过，都计为任务完成。
 - patch 文件作为独立输入写入 `plan.json`；
 - 不存在针对 task ID、模型名或历史错误字符串的特殊成功分支。
 
-## 5. 两个未进入模型实验的任务
+## 5. 退役前未进入模型实验的两个任务
 
 ### 5.1 `pytest-decorator-source-output`
 
@@ -123,15 +130,15 @@ acceptance 通过，都计为任务完成。
 
 题面要求修复“多打印一行 decorator”的行为，语义上指向删除 decorator 行；上游修复和隐藏
 测试却要求输出中出现 `@foo`。遵循题面的合法实现可能稳定得到 0 分，因此它不能进入能力完成率
-分母。当前没有改写该任务，因为还没有建立同时忠实于原问题和隐藏行为的可靠验收契约。
+分母。退役前没有改写该任务，因为当时没有建立同时忠实于原问题和隐藏行为的可靠验收契约。
 
 ### 5.2 `click-borrowed-pager-stdout`
 
 状态：`derivable`，但 fixture `Not ready`。
 
 该任务的题面和隐藏验收一致，但 Python 3.9 环境中的 `toml==0.10.2` 会在补丁执行前抛出
-`IndexError`。这是环境 / fixture 事故，不是 Agent 失败，也不是不可推导。正式模型批次使用通用
-`--exclude-task click-borrowed-pager-stdout` 显式排除，并将排除项写入 plan 收据。
+`IndexError`。这是环境 / fixture 事故，不是 Agent 失败，也不是不可推导。v4 退役前曾计划用
+通用 exclusion 记录它；该计划现已作废，不再运行。
 
 ## 6. 双向 fixture 预检证据
 
@@ -164,30 +171,22 @@ acceptance 通过，都计为任务完成。
 也不能生成 FastPath 命中或模型任务完成数据。`verify_fixtures` 报告中的 readiness 字段是本节
 唯一应被解释的效果指标。
 
-## 7. 下一轮实验矩阵
+## 7. 中止批次
 
-在 `--mode both --cycles 1` 下，每个模型计划运行 57 条 trajectory：
+| 批次 | 模型 / effort | 计划 | 已保存正式结果 | 审计 | 用途 |
+| --- | --- | ---: | ---: | --- | --- |
+| `qqcode-abba-20260810-150812-056856` | sol / medium | 57 | 0 | incomplete，57 issues | PATH 事故诊断 |
+| `qqcode-abba-20260810-150932-590657` | sol / medium | 57 | 3 | incomplete，54 issues | 中止边界诊断 |
 
-- 13 个简单 / 中等任务，各运行 4 条 AB/BA trajectory，共 52 条；
-- 5 个 `full_only` 任务，各运行 1 条 FullAgent trajectory，共 5 条。
+第一个批次 preflight 只 ready 1/18；第二个批次 preflight ready 18/18，三条已保存结果中两条
+acceptance 失败、一条通过。这个 3/57 不构成抽样结果，不计算任何百分比，也不与其他批次合并。
+terra 没有启动正式任务批次。
 
-实验前必须再次执行 18/18 双向预检。每个模型必须生成独立完整批次，不能跨 HEAD、任务清单、
-模型、mode、事故口径或不完整批次手工合并。
+不存在“下一轮 v4 矩阵”。旧命令和 57-run 计划全部作废。
 
-正式报告必须按难度同时输出：
+## 8. 退役后的证据边界
 
-| 难度 | FastPath 指标 | 完成路径 | 总体指标 |
-| --- | --- | --- | --- |
-| 简单 | hits / automatic attempts | FastPath、直接 FullAgent、FullAgent 兜底 | acceptance 完成率 |
-| 中等 | hits / automatic attempts | FastPath、直接 FullAgent、FullAgent 兜底 | acceptance 完成率 |
-| 复杂 / `full_only` | 不适用 | forced FullAgent | acceptance 完成率 |
-
-每一项都要同时保留 `all`、`clean`、`measurable` 分母及事故数。FastPath 命中只描述路径，
-不能替代隐藏 acceptance；API / 模型事故不能静默删除，也不能直接解释为 Agent 执行失败。
-
-## 8. 当前验证状态与限制
-
-当前仓库验证：
+退役前最后记录的离线验证：
 
 - pytest：`804 passed, 2 xfailed`；
 - Ruff：`All checks passed!`；
@@ -195,10 +194,11 @@ acceptance 通过，都计为任务完成。
 - repaired fixture：7/7 双向 Ready；
 - 模型候选集：18/18 双向 Ready。
 
-仍需保留的限制：
+必须保留的限制：
 
-- v4 全量模型实验尚未运行，三档任务的最新命中率和完成率均为“未测”；
+- v4 没有完整模型实验，三档任务的命中率和完成率均为“无有效结果”；
 - `pytest-decorator-source-output` 仍因题面与隐藏验收方向冲突而排除；
 - `click-borrowed-pager-stdout` 仍因环境启动事故而排除；
 - 两个沿用 `full_only` 的 repaired fixture 尚未做独立难度代表性审计；
-- FastPath 终止性假阳性后的安全升级机制尚未设计或实现。
+- FastPath 终止性假阳性后的安全升级机制尚未设计或实现；
+- 本任务集只保留 provenance，任何后续效果报告都不得引用它作为新分母。

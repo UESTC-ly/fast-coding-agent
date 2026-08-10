@@ -1,0 +1,29 @@
+{
+  "runs": [
+    {
+      "task_id": "pytest-skipif-string-condition-caching",
+      "category": "medium",
+      "mode": "automatic",
+      "order": "preflight",
+      "cycle": 1,
+      "agent_success": false,
+      "mode_used": "",
+      "finish_reason": "",
+      "fastpath_attempted": false,
+      "fastpath_success": false,
+      "turns_used": 0,
+      "tokens_total": 0,
+      "tokens_routing": 0,
+      "tokens_fastpath": 0,
+      "tokens_fullagent": 0,
+      "duration_ms": 0.0,
+      "behavioral_complete": true,
+      "acceptance_output": "F                                                                        [100%]\n=================================== FAILURES ===================================\n_________________ TestFunctional.test_reevaluate_dynamic_expr __________________\n\nself = <test_mark.TestFunctional object at 0x1068cddf0>\ntestdir = <Testdir local('/private/var/folders/3g/tjxwybzn0l37065r7s3tzcdh0000gn/T/pytest-of-li/pytes\n\u2026 [1821 chars omitted] \u2026\n------------------ Captured stdout call -----------------------------\n============================= test session starts ==============================\nplatform darwin -- Python 3.9.6, pytest-6.2.5, py-1.11.0, pluggy-0.13.1\nrootdir: /private/var/folders/3g/tjxwybzn0l37065r7s3tzcdh0000gn/T/pytest-of-li/pytest-3136/test_reevaluate_dynamic_expr0\ncollected 2 items\n\ntest_reevaluate_dynamic_expr1.py s                                       [ 50%]\ntest_reevaluate_dynamic_expr2.py s                                       [100%]\n\n============================== 2 skipped in 0.00s ==============================\n=========================== short test summary info ============================\nFAILED testing/test_mark.py::TestFunctional::test_reevaluate_dynamic_expr - A...\n1 failed, 91 deselected in 0.10s\n",
+      "error": null,
+      "model_calls": 0,
+      "retried_calls": 0,
+      "fastpath_reason": "",
+      "incident_type": null
+    }
+  ]
+}

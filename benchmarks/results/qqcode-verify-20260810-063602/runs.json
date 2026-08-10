@@ -1,0 +1,29 @@
+{
+  "runs": [
+    {
+      "task_id": "pytest-saferepr-broken-repr",
+      "category": "simple",
+      "mode": "automatic",
+      "order": "preflight",
+      "cycle": 1,
+      "agent_success": false,
+      "mode_used": "",
+      "finish_reason": "",
+      "fastpath_attempted": false,
+      "fastpath_success": false,
+      "turns_used": 0,
+      "tokens_total": 0,
+      "tokens_routing": 0,
+      "tokens_fastpath": 0,
+      "tokens_fullagent": 0,
+      "duration_ms": 0.0,
+      "behavioral_complete": true,
+      "acceptance_output": "INTERNALERROR> Traceback (most recent call last):\nINTERNALERROR>   File \"/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/qqcode-verify-20260810-063602/runs/001-pytest-saferepr-broken-repr-automatic-preflight-c1/workspace-eval/src/_pytest/_io/saferepr.py\", line 56, in repr_instance\nINTERNALERROR>     s = repr(x)\nINTERNALERROR>   File \"/Volumes/DevExpand/LLM/codeAgent/qqcode\n\u2026 [4826 chars omitted] \u2026\nght-c1/workspace-eval/src/_pytest/_io/saferepr.py\", line 51, in repr\nINTERNALERROR>     s = _format_repr_exception(exc, x)\nINTERNALERROR>   File \"/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/qqcode-verify-20260810-063602/runs/001-pytest-saferepr-broken-repr-automatic-preflight-c1/workspace-eval/src/_pytest/_io/saferepr.py\", line 23, in _format_repr_exception\nINTERNALERROR>     exc_info, obj.__class__.__name__, id(obj)\nINTERNALERROR>   File \"/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/qqcode-verify-20260810-063602/runs/001-pytest-saferepr-broken-repr-automatic-preflight-c1/workspace-eval/testing/io/test_saferepr.py\", line 166, in __getattribute__\nINTERNALERROR>     raise RuntimeError\nINTERNALERROR> RuntimeError\n\nno tests ran in 0.02s\n",
+      "error": null,
+      "model_calls": 0,
+      "retried_calls": 0,
+      "fastpath_reason": "",
+      "incident_type": null
+    }
+  ]
+}

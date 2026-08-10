@@ -1,0 +1,60 @@
+{
+  "config": {
+    "mode": "automatic_only",
+    "model": "gpt-5.6-terra",
+    "provider": "openai",
+    "reasoning_effort": "",
+    "cycles": 8,
+    "scheduled_mode": "automatic",
+    "max_turns": 30,
+    "tasks": 1,
+    "timestamp": "20260810-075724"
+  },
+  "derivability": {
+    "measurable_tasks": 1,
+    "excluded": {},
+    "excluded_count": 0,
+    "behavioral_rate_measurable": 0.6875,
+    "behavioral_rate_measurable_full": 0.0,
+    "note": "behavioral_rate_measurable covers only fixtures whose hidden assertion is derivable from the statement the agent was shown. The all_runs rates below include every fixture and therefore understate capability; see tasks/derivability.json for the per-fixture verdict and reasoning."
+  },
+  "incidents": {
+    "total": 0,
+    "by_type": {},
+    "note": "Incident runs excluded from behavioral_rate and paired comparisons."
+  },
+  "all_runs": {
+    "automatic": {
+      "attempted": 16,
+      "incidents": 0,
+      "behavioral_complete": 11,
+      "behavioral_rate": 0.6875,
+      "avg_tokens": 9875.5625,
+      "avg_turns": 0.0,
+      "avg_model_calls": 1.375,
+      "avg_duration_ms": 83205.64462761104
+    },
+    "full": {
+      "attempted": 0,
+      "incidents": 0,
+      "behavioral_complete": 0,
+      "behavioral_rate": 0.0,
+      "avg_tokens": 0.0,
+      "avg_turns": 0.0,
+      "avg_model_calls": 0.0,
+      "avg_duration_ms": 0.0
+    }
+  },
+  "fastpath": {
+    "attempted": 11,
+    "completed": 11,
+    "upgrades": 0,
+    "success_rate": 1.0
+  },
+  "paired": {
+    "pairs": 0,
+    "token_delta_full_minus_auto": 0.0,
+    "turn_delta_full_minus_auto": 0.0,
+    "duration_delta_ms": 0.0
+  }
+}

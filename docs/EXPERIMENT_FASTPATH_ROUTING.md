@@ -1,8 +1,8 @@
 # FastPath 路由与任务完成实验
 
 更新日期：2026-08-10
-状态：历史效果结果冻结；新 v4 全量模型实验尚未运行。2026-08-10 已完成
-`anthropic / claude-sonnet-5` live smoke 和 18-task 双向 fixture 预检。
+状态：历史效果结果冻结并纳入 Git 存档；v4 任务集及其中止批次已退役，不再用于效果结论。
+新的验证方法处于预注册阶段，尚未运行。
 
 ## 1. 实验要回答什么
 
@@ -57,40 +57,25 @@ FastPath 命中率不是产品目标，也不要求简单或中等任务全部�
 `qqcode-verify-20260810-063530`、`qqcode-verify-20260810-063602`。
 较早的 2 条 smoke 运行因后续源码/报告修复而没有合并到正式分母。
 
-### 3.1 新 v4 输入与仪器边界
+### 3.1 已退役的 v4 输入与中止批次
 
-新的默认 suite 仍有 20 个任务：简单 8、中等 7、复杂 5。v4 以新 ID 替换 7 个有题面、
-字面断言或整文件 acceptance 缺陷的旧定义，而不是把同一问题重复加入分母。修复后有 19 个
-derivable fixture；`click-borrowed-pager-stdout` 仍在 Python 3.9 + `toml==0.10.2` 的测试
-启动阶段崩溃，因此当前模型候选是 18 个：简单 7、中等 6、复杂 5。
+v4 曾包含 20 个任务，并在 clean HEAD `43c56c355851df1fee25f6760fe56ad53fd54f7a`
+上得到 18/18 baseline failed、18/18 pinned reference passed 的双向预检结果。这个事实只证明当时
+fixture 的 reference 可运行，从未证明任务代表性或 Agent 能力。
 
-这些难度数字沿用旧任务标签；本轮只修测量有效性，没有完成独立难度复审。两个被继承为
-`full_only` 的 repaired 任务不能仅凭标签证明其本身具有复杂任务代表性。
+2026-08-10 启动了两个 `gpt-5.6-sol / medium` 批次，随后按用户要求停止：
 
-replacement 继承 pinned repository、base commit、source patch、allowed paths、runtime 和难度。
-它只允许修订题面、聚焦 acceptance command，以及本地语义 test patch 的 provenance。
-4 个本地 test patch 都同时校验固定 SWE-bench test patch SHA 和本地 SHA，并进入 plan 输入
-收据；不能越出 suite 目录或使用 symlink。该机制不包含 task id、模型名或参考输出专用的
-成功分支。
+- `qqcode-abba-20260810-150812-056856`：计划 57，preflight ready 1/18，正式结果 0，
+  audit `incomplete`；原因是启动命令替换 PATH 后，固定 runtime 所需的 Python 不可见；
+- `qqcode-abba-20260810-150932-590657`：preflight ready 18/18，计划 57，停止时保存 3 条，
+  audit `incomplete`，没有 `report.json`。
 
-这 18 个候选在 clean HEAD `43c56c355851df1fee25f6760fe56ad53fd54f7a` 上完成双向预检：
-baseline 18/18 失败、pinned reference 18/18 通过；批次生成时写入 `report.json` 的 receipt
-audit 为 18/18 complete、0 issue。
-plan SHA-256 为 `efeba8a191be75c375e7d559e952a4d214ac1e615eb59eabb73e1f19b5d8cee9`，收据为
-[plan.json](../benchmarks/results/qqcode-verify-20260810-144500-324295/plan.json)、
-[audit.json](../benchmarks/results/qqcode-verify-20260810-144500-324295/audit.json) 和
-[report.md](../benchmarks/results/qqcode-verify-20260810-144500-324295/report.md)。
-较新的文档 HEAD 上重跑独立 auditor 后，当前本地 `audit.json` 已被覆盖为
-`incomplete / source_drift`；这是 plan 固定的代码 HEAD 与审计时 HEAD 不同的收据状态，不是
-fixture 预检结果。运行当时的完整审计快照仍在 `report.json.receipt_audit`。
+第二个批次的 3 条只用于证明中止边界：两条 acceptance 失败、一条通过。它不是完整调度，不得
+计算完成率、命中率、AB 差异或模型结论，也不得与任何历史或未来批次合并。terra 没有启动正式
+任务批次。
 
-此前 clean HEAD `10d43c8990f23da3099ec0996fbefdf607c94b7b` 上的 live smoke 通过：
-5/5 checks、4 calls、0 retry、
-0 structured-output error，见
-[JSON 收据](../benchmarks/results/qqcode-smoke-20260810-131319.json)。
-
-这些只证明实验输入和指定 provider/model 的基本链路可用，**不是任务完成数据**。
-新的 18-task 模型实验仍未启动。
+v4 现已整体退役。它的 suite、报告和本地收据保留作 provenance，但不再修订、扩样或运行。
+新的 [FastPath 有效性验证方案](FASTPATH_EFFECTIVENESS_TEST_PLAN.md) 使用完全独立的任务总体。
 
 ## 4. 历史窄样本结果：按难度统计
 
@@ -164,7 +149,7 @@ ledger。L1 契约失效会使用既有路由 fallback；如果后续路径完�
 
 历史正式 36 条样本没有复杂任务，因此不存在可报告的复杂任务完成率或 FastPath 命中率。
 
-v4 已准备 5 个通过双向预检的复杂 fixture，但还没有模型 trajectory；预检通过不能写成
+退役的 v4 曾准备 5 个通过双向预检的复杂 fixture，但没有形成完整模型批次；预检通过不能写成
 FullAgent 完成。因此复杂任务完成率仍是“未测”，FastPath 仍应标为“不适用”。
 
 一个不同指纹的历史 `importlib` 小样本是 FullAgent 0/3。每个模型只有 1 条运行，
@@ -177,11 +162,10 @@ FullAgent 完成。因此复杂任务完成率仍是“未测”，FastPath 仍�
 - 新仪器已为未来 trace 增加 `tokens_subagent`，但历史 606,917 token 的阶段归因缺口无法可靠回填；旧迁移行只能默认为 0。
 - 新仪器已为未来结构化响应异常增加 typed error 和 trace/report 计数，但历史收据没有该字段，不能可靠回填。
 - 当前没有正式复杂任务模型批次。
-- 当前实现的完整离线测试实测为 804 passed / 2 xfailed；这只证明离线代码检查。
-- live smoke 只验证 `anthropic / claude-sonnet-5` 的 adapter、billing、structured output、
-  tool call 和 routing；不覆盖 repo provisioning 或隐藏 acceptance。
-- 新 v4 批次必须显式排除尚未 ready 的 `click-borrowed-pager-stdout`，同时让排除项进入
-  `plan.json`；不能通过修改 derivability 隐藏环境问题。
+- 最近一次完整离线测试记录为 804 passed / 2 xfailed；这只证明当时的离线代码检查。
+- live smoke 只验证指定 provider/model 的 adapter、billing、structured output、tool call 和
+  routing；不覆盖 repo provisioning 或隐藏 acceptance。
+- v4 及其中止批次不再运行，不得通过继续修题或删掉不利运行来形成新分母。
 
 ## 8. 本文不作出的结论
 
@@ -191,3 +175,11 @@ FullAgent 完成。因此复杂任务完成率仍是“未测”，FastPath 仍�
 - 不把 API/模型事故静默删除，也不把它们算成 Agent 执行失败。
 - 不根据 2 个 fixture 推断复杂任务表现或总体生产完成率。
 - 不把不同源码指纹、不同实验设计的样本拼成一个更大的分母。
+
+## 9. 后续证据边界
+
+- 最早 36 条完整结果及其全部已有原始收据见
+  [历史完整基线存档](FASTPATH_HISTORICAL_BASELINE.md)；
+- 新实验只能按 [FastPath 有效性验证方案](FASTPATH_EFFECTIVENESS_TEST_PLAN.md) 另起 sealed
+  batch；
+- 两套证据分别报告，永不合并分母。
