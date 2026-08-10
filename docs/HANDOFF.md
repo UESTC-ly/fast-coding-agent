@@ -143,12 +143,19 @@ replacement 继承 repository、base commit、allowed paths、runtime 和难度�
 - 批次：`qqcode-verify-20260810-144500-324295`；
 - HEAD：`43c56c355851df1fee25f6760fe56ad53fd54f7a`，`dirty=false`；
 - 结果：18/18 baseline failed、18/18 reference passed、18/18 ready；
-- audit：`complete`，18 scheduled / 18 completed，0 issue；
+- 批次生成时写入 `report.json` 的 receipt audit：`complete`，18 scheduled /
+  18 completed，0 issue；
 - plan SHA-256：`efeba8a191be75c375e7d559e952a4d214ac1e615eb59eabb73e1f19b5d8cee9`；
 - plan 输入：v4 suite、两个任务清单和 4 个本地 test patch，共 7 个冻结输入；
 - 本地文件：[report.md](../benchmarks/results/qqcode-verify-20260810-144500-324295/report.md)、
   [plan.json](../benchmarks/results/qqcode-verify-20260810-144500-324295/plan.json)、
   [audit.json](../benchmarks/results/qqcode-verify-20260810-144500-324295/audit.json)。
+
+后续从只增加文档提交的较新 HEAD 再运行独立 auditor，会按设计把 `audit.json` 覆盖为
+`incomplete / source_drift`；当前本地 `audit.json` 正是这个状态。它表示审计时 HEAD 已不同于
+plan 冻结的代码 HEAD，不表示 18 个 fixture 的双向预检退化。冻结批次运行当时的审计快照
+仍保留在 `report.json.receipt_audit`；复核时必须同时查看 plan 的 `source_pre`，不能只引用当前
+`audit.json`。
 
 `benchmarks/results/` 被 Git 忽略；这些是本机收据，不会随 push 发布。旧 v3 清单和收据仍
 保留为历史输入，不用于新的默认批次。
@@ -230,7 +237,7 @@ HEAD、dirty hash、任务清单、模型、mode、事故口径或不完整批�
 - Ruff：`All checks passed!`；
 - mypy（`qqcode` + `benchmarks/qqcode_benchmark.py`）：`Success: no issues found in 48 source files`；
 - v4 repaired fixture：7/7 双向 ready；
-- 当前模型候选集：18/18 双向 ready，结构审计 complete；
+- 当前模型候选集：18/18 双向 ready，批次内嵌 receipt audit complete；
 - live smoke：5/5 checks，通过且有 JSON 收据。
 
 分支尚未 push。提交时使用 `.venv` PATH，禁止 `--no-verify`。

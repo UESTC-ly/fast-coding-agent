@@ -74,11 +74,15 @@ replacement 继承 pinned repository、base commit、source patch、allowed path
 成功分支。
 
 这 18 个候选在 clean HEAD `43c56c355851df1fee25f6760fe56ad53fd54f7a` 上完成双向预检：
-baseline 18/18 失败、pinned reference 18/18 通过，结构审计 18/18 complete、0 issue。
+baseline 18/18 失败、pinned reference 18/18 通过；批次生成时写入 `report.json` 的 receipt
+audit 为 18/18 complete、0 issue。
 plan SHA-256 为 `efeba8a191be75c375e7d559e952a4d214ac1e615eb59eabb73e1f19b5d8cee9`，收据为
 [plan.json](../benchmarks/results/qqcode-verify-20260810-144500-324295/plan.json)、
 [audit.json](../benchmarks/results/qqcode-verify-20260810-144500-324295/audit.json) 和
 [report.md](../benchmarks/results/qqcode-verify-20260810-144500-324295/report.md)。
+较新的文档 HEAD 上重跑独立 auditor 后，当前本地 `audit.json` 已被覆盖为
+`incomplete / source_drift`；这是 plan 固定的代码 HEAD 与审计时 HEAD 不同的收据状态，不是
+fixture 预检结果。运行当时的完整审计快照仍在 `report.json.receipt_audit`。
 
 此前 clean HEAD `10d43c8990f23da3099ec0996fbefdf607c94b7b` 上的 live smoke 通过：
 5/5 checks、4 calls、0 retry、
