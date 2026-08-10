@@ -31,7 +31,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -382,6 +382,9 @@ class RunRecord:
     candidate_patches: int = 0
     candidate_patch_errors: int = 0
     final_patch_sha256: str = ""
+    # Per-checkpoint metadata: [{seq, label, turn, patch_file, sha256, changed_files,
+    # bytes, error, at}, ...]. Empty when no checkpoints were recorded.
+    candidate_history: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1177,7 +1180,7 @@ def _verify_fixture(
 
 
 def _apply_evidence(record: RunRecord, recorder: EvidenceRecorder) -> None:
-    """Copy evidence counts onto the run receipt.
+    """Copy evidence counts and checkpoint history onto the run receipt.
 
     Applied on the failure path too: a run that died mid-agent is exactly the
     run whose surviving patch evidence needs to be visible in `runs.json`.
@@ -1188,6 +1191,18 @@ def _apply_evidence(record: RunRecord, recorder: EvidenceRecorder) -> None:
     record.candidate_patches = int(summary["candidate_patches"])
     record.candidate_patch_errors = int(summary["checkpoint_errors"])
     record.final_patch_sha256 = str(summary["final_patch_sha256"])
+    # Load the per-checkpoint metadata from the index, omitting the 'truncated'
+    # field (it's an internal detail) and relativizing patch_file to the run dir.
+    if recorder.index_path.exists():
+        index = json.loads(recorder.index_path.read_text())
+        record.candidate_history = [
+            {
+                k: v
+                for k, v in cp.items()
+                if k in ("seq", "label", "turn", "patch_file", "sha256", "changed_files", "bytes", "error", "at")
+            }
+            for cp in index.get("checkpoints", [])
+        ]
 
 
 def _run_qqcode(
