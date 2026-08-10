@@ -40,7 +40,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from benchmarks import suite_lifecycle  # noqa: E402
+from benchmarks import suite_lifecycle, task_contract  # noqa: E402
 from benchmarks.qqcode_benchmark_audit import (  # noqa: E402
     audit_receipts,
     build_plan,
@@ -133,6 +133,25 @@ def _resolve_local_test_patches(
         fixture["test_patch_file"] = str(patch_path)
         if patch_path not in inputs:
             inputs.append(patch_path)
+
+
+def suite_schema_default(path: Path) -> int:
+    """The schema version a manifest's tasks inherit when they omit one.
+
+    Read separately from `_load_task_bundle` so contract auditing applies at the
+    live-run boundary without changing what offline loading returns: a cohort
+    whose tasks are inadmissible must still be readable for provenance.
+    """
+    data = json.loads(path.absolute().read_text())
+    raw = data.get("schema_version", task_contract.SCHEMA_V1)
+    if not isinstance(raw, int) or isinstance(raw, bool):
+        raise ValueError(f"{path}: schema_version must be an integer")
+    if raw not in task_contract.KNOWN_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"{path}: unknown schema_version {raw} "
+            f"(known: {sorted(task_contract.KNOWN_SCHEMA_VERSIONS)})"
+        )
+    return raw
 
 
 def _load_task_bundle(
@@ -1975,6 +1994,17 @@ def main(argv: list[str] | None = None) -> int:
     refusing = suite_lifecycle.refusals(lifecycles, operation)
     if refusing:
         print(suite_lifecycle.format_refusal(operation, refusing))
+        return 1
+
+    # Contract audit fails closed for the same reason the lifecycle guard does:
+    # a task whose hidden acceptance asks for something its statement never
+    # stated fails both arms for a reason unrelated to routing, which silently
+    # contaminates the completion-rate denominator.
+    violations = task_contract.validate_task_contracts(
+        tasks, suite_default=suite_schema_default(Path(args.tasks_file))
+    )
+    if violations:
+        print(task_contract.format_violations(violations))
         return 1
 
     known_task_ids = {task["id"] for task in tasks}

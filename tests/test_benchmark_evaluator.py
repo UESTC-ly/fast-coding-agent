@@ -1733,3 +1733,105 @@ class TestRetiredDefaultSuite:
         tasks = bench.load_tasks()
 
         assert len(tasks) == 20
+
+
+class TestTaskContractGuard:
+    """Contract auditing must fail closed at the live-run boundary.
+
+    Structural admissibility is already unit-tested; what these lock is that an
+    inadmissible cohort cannot reach fixture provisioning or a model call.
+    """
+
+    _EXECUTE_ARGS = (
+        "--execute",
+        "--provider",
+        "openai",
+        "--model",
+        "model-x",
+        "--effort",
+        "medium",
+    )
+
+    @staticmethod
+    def _v2_suite(tmp_path: Path, **task_overrides: Any) -> Path:
+        task: dict[str, Any] = {
+            "id": "contract-task",
+            "category": "simple",
+            "baseline_behavior": "Loading a TOML config raises UnicodeDecodeError.",
+            "target_behavior": "Loading a TOML config in binary mode returns values.",
+            "success_criteria": [
+                "Binary mode returns the parsed values.",
+                "Text mode still succeeds.",
+            ],
+        }
+        task.update(task_overrides)
+        manifest = tmp_path / "suite.json"
+        manifest.write_text(json.dumps({"schema_version": 2, "tasks": [task]}))
+        return manifest
+
+    def test_inadmissible_v2_task_refuses_execute(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        results = tmp_path / "results"
+        monkeypatch.setattr(bench, "RESULTS_ROOT", results)
+        manifest = self._v2_suite(tmp_path, success_criteria=["only one assertion"])
+
+        exit_code = bench.main([*self._EXECUTE_ARGS, "--tasks-file", str(manifest)])
+        out = capsys.readouterr().out
+
+        assert exit_code == 1
+        assert "Task contract audit failed" in out
+        assert "contract-task" in out
+        assert "no model call was made" in out
+        assert not results.exists()
+
+    def test_admissible_v2_task_passes_the_guard(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Negative control: a guard that refused everything would pass the test above."""
+        results = tmp_path / "results"
+        monkeypatch.setattr(bench, "RESULTS_ROOT", results)
+
+        def _refuse_fetch(task: dict[str, Any], cache: Any = None) -> None:
+            raise RuntimeError("fixture fetch stopped by test")
+
+        monkeypatch.setattr(bench, "_fetch_fixture", _refuse_fetch)
+        manifest = self._v2_suite(tmp_path)
+
+        exit_code = bench.main([*self._EXECUTE_ARGS, "--tasks-file", str(manifest)])
+        out = capsys.readouterr().out
+
+        assert exit_code == 1
+        assert "Task contract audit failed" not in out
+        assert "fixture fetch stopped by test" in out
+        assert results.exists()
+
+    def test_missing_contract_field_names_every_gap(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(bench, "RESULTS_ROOT", tmp_path / "results")
+        manifest = tmp_path / "suite.json"
+        manifest.write_text(
+            json.dumps({"schema_version": 2, "tasks": [{"id": "bare"}]})
+        )
+
+        exit_code = bench.main([*self._EXECUTE_ARGS, "--tasks-file", str(manifest)])
+        out = capsys.readouterr().out
+
+        assert exit_code == 1
+        for field in ("baseline_behavior", "target_behavior", "success_criteria"):
+            assert field in out
+
+    def test_retired_v1_cohort_stays_readable_offline(self) -> None:
+        """Contract auditing must not break provenance for v1 cohorts."""
+        assert len(bench.load_tasks()) == 20
+        assert bench.suite_schema_default(bench.TASKS_PATH) == 1
