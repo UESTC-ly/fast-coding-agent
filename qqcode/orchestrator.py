@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from qqcode.acceptance import AcceptanceHarness, all_passed, filter_acceptance_paths, first_failure
 from qqcode.agents.full_agent import FullAgentInput, execute_full_agent
@@ -29,6 +29,16 @@ from qqcode.workspace.worktree import Seed, WorktreeWorkspace
 
 Mode = Literal["auto", "fast", "full"]
 CandidateCallback = Callable[[Path], None]
+
+# Observer for intermediate candidate state: (label, turn, workspace_root).
+#
+# `on_candidate` fires only where a candidate is terminal, and never at all when
+# FastPath escalates — the shadow is discarded on the way out, taking the patch
+# with it. A checkpoint instead fires at every point where a shadow still exists
+# but might not exist a moment later, so an external recorder can copy the patch
+# out before the workspace is deleted, the loop gets stuck, `max_turns` is
+# reached, an exception unwinds, or the process is killed.
+CheckpointCallback = Callable[[str, int, Path], None]
 
 
 @dataclass
@@ -67,6 +77,7 @@ def run_task(
     history: str = "",
     on_event: EventCallback | None = None,
     on_candidate: CandidateCallback | None = None,
+    on_checkpoint: CheckpointCallback | None = None,
 ) -> RunResult:
     """Run a task against a repository.
 
@@ -98,6 +109,13 @@ def run_task(
             external evaluator inspect their actual patch while the shadow
             still exists. Observer time is excluded from persisted trace
             duration.
+        on_checkpoint: Synchronous observer called as `(label, turn, root)` at
+            every point where a shadow workspace still exists but may not
+            survive the next step — after each Full Agent turn, and at the end
+            of a FastPath attempt whether or not it succeeded. Lets an external
+            recorder preserve candidate patches that `on_candidate` never sees,
+            such as an escalated FastPath attempt. Observer time is excluded
+            from persisted trace duration.
     """
     t0 = time.monotonic()
     observer_elapsed = 0.0
@@ -111,7 +129,17 @@ def run_task(
         finally:
             observer_elapsed += time.monotonic() - started
 
+    def observe_checkpoint(label: str, turn: int, root: Path) -> None:
+        nonlocal observer_elapsed
+        started = time.monotonic()
+        try:
+            if on_checkpoint is not None:
+                on_checkpoint(label, turn, root)
+        finally:
+            observer_elapsed += time.monotonic() - started
+
     candidate_observer = observe_candidate if on_candidate is not None else None
+    checkpoint_observer = observe_checkpoint if on_checkpoint is not None else None
 
     def agent_elapsed() -> float:
         return max(0.0, time.monotonic() - t0 - observer_elapsed)
@@ -145,6 +173,7 @@ def run_task(
             harness=harness, dry_run=dry_run, max_turns=max_turns,
             escalation_context="", confirm=confirm, seed=seed,
             history=history, on_event=on_event, on_candidate=candidate_observer,
+            on_checkpoint=checkpoint_observer,
         )
         _finalise_trace(record, result, ledger, agent_elapsed(), trace_store)
         return result
@@ -157,6 +186,7 @@ def run_task(
             task, repo, client, skill_index, (), harness, dry_run, record,
             confirm=confirm, seed=seed, history=history,
             on_candidate=candidate_observer,
+            on_checkpoint=checkpoint_observer,
         )
         if fp_result is not None:
             _finalise_trace(record, fp_result, ledger, agent_elapsed(), trace_store)
@@ -190,6 +220,7 @@ def run_task(
             confirm=confirm, seed=seed, history=history,
             prefetch_hint=routing.prefetch_hint,
             on_candidate=candidate_observer,
+            on_checkpoint=checkpoint_observer,
         )
         if fp_result is not None:
             _finalise_trace(record, fp_result, ledger, agent_elapsed(), trace_store)
@@ -202,6 +233,7 @@ def run_task(
         harness=harness, dry_run=dry_run, max_turns=max_turns,
         escalation_context=esc, confirm=confirm, seed=seed,
         history=history, on_event=on_event, on_candidate=candidate_observer,
+        on_checkpoint=checkpoint_observer,
     )
     _finalise_trace(record, result, ledger, agent_elapsed(), trace_store)
     return result
@@ -256,6 +288,7 @@ def _try_fastpath(
     history: str = "",
     prefetch_hint: tuple[str, ...] = (),
     on_candidate: CandidateCallback | None = None,
+    on_checkpoint: CheckpointCallback | None = None,
 ) -> tuple[RunResult | None, str]:
     """Attempt FastPath in a fresh shadow workspace.
 
@@ -281,6 +314,16 @@ def _try_fastpath(
         if record is not None:
             record.fastpath_success = fp.success
             record.fastpath_reason = "ok" if fp.success else fp.escalation_reason
+
+        # Checkpoint before branching on success. An escalating attempt returns
+        # immediately below, and this `with` block then deletes the shadow, so
+        # this is the only moment its patch can still be preserved.
+        if on_checkpoint is not None:
+            on_checkpoint(
+                "fastpath_ok" if fp.success else "fastpath_escalated",
+                0,
+                workspace.root,
+            )
 
         if not fp.success:
             return None, build_escalation_context(fp, task)
@@ -359,9 +402,32 @@ def _run_fullagent(
     history: str = "",
     on_event: EventCallback | None = None,
     on_candidate: CandidateCallback | None = None,
+    on_checkpoint: CheckpointCallback | None = None,
 ) -> RunResult:
     with WorktreeWorkspace(repo, use_git=True, seed=seed) as workspace:
         baseline = workspace.snapshot()
+
+        # Checkpoint at turn boundaries by observing the event the loop already
+        # emits. Turn N's tool calls have all run by the time turn N+1 starts,
+        # so the patch captured here is that turn's completed work. Deriving the
+        # boundary from events keeps the agent loop unaware of persistence.
+        observed_event = on_event
+        if on_checkpoint is not None:
+            last_turn = 0
+
+            def observed_event(event: Any) -> None:  # noqa: F811
+                nonlocal last_turn
+                if on_event is not None:
+                    on_event(event)
+                kind = getattr(event, "kind", "")
+                turn = int(getattr(event, "turn", 0) or 0)
+                if kind == "turn_start" and turn > 1:
+                    on_checkpoint(f"turn-{turn - 1}", turn - 1, workspace.root)
+                    last_turn = turn - 1
+                elif kind == "finish" and turn > last_turn:
+                    on_checkpoint(f"turn-{turn}", turn, workspace.root)
+                    last_turn = turn
+
         inp = FullAgentInput(
             task=task,
             baseline=baseline,
@@ -371,9 +437,20 @@ def _run_fullagent(
             max_turns=max_turns,
             model_tier=ModelTier.BALANCED,
             history=history,
-            on_event=on_event,
+            on_event=observed_event,
         )
-        fa = execute_full_agent(inp, workspace, client)
+        try:
+            fa = execute_full_agent(inp, workspace, client)
+        except BaseException:
+            # The shadow is about to be destroyed by the `with` block as the
+            # exception unwinds. Preserve whatever the agent had produced;
+            # without this an aborted run leaves no patch evidence at all.
+            if on_checkpoint is not None:
+                on_checkpoint("fullagent_aborted", 0, workspace.root)
+            raise
+
+        if on_checkpoint is not None:
+            on_checkpoint(f"fullagent_{fa.finish_reason}", fa.turns_used, workspace.root)
 
         if on_candidate is not None:
             on_candidate(workspace.root)

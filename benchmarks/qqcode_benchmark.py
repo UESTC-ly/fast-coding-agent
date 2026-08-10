@@ -49,6 +49,7 @@ from benchmarks.qqcode_benchmark_audit import (  # noqa: E402
     file_receipt,
     write_json_atomic,
 )
+from benchmarks.run_evidence import EvidenceRecorder  # noqa: E402
 from benchmarks.suite_lifecycle import SuiteLifecycle  # noqa: E402
 from qqcode.config import Config  # noqa: E402
 from qqcode.memory.trace import TraceStore  # noqa: E402
@@ -354,6 +355,14 @@ class RunRecord:
     baseline_failed: bool | None = None
     reference_passed: bool | None = None
     preflight_ready: bool | None = None
+    # Per-turn evidence receipts. Counts what was persisted for this trajectory,
+    # so a run whose shadow is gone can still be shown to have left a patch.
+    # 0/"" on runs recorded before this instrumentation existed.
+    events_recorded: int = 0
+    candidate_checkpoints: int = 0
+    candidate_patches: int = 0
+    candidate_patch_errors: int = 0
+    final_patch_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1148,6 +1157,20 @@ def _verify_fixture(
 # ---------------------------------------------------------------------------
 
 
+def _apply_evidence(record: RunRecord, recorder: EvidenceRecorder) -> None:
+    """Copy evidence counts onto the run receipt.
+
+    Applied on the failure path too: a run that died mid-agent is exactly the
+    run whose surviving patch evidence needs to be visible in `runs.json`.
+    """
+    summary = recorder.summary()
+    record.events_recorded = int(summary["events"])
+    record.candidate_checkpoints = int(summary["checkpoints"])
+    record.candidate_patches = int(summary["candidate_patches"])
+    record.candidate_patch_errors = int(summary["checkpoint_errors"])
+    record.final_patch_sha256 = str(summary["final_patch_sha256"])
+
+
 def _run_qqcode(
     statement: str,
     workspace: Path,
@@ -1159,6 +1182,7 @@ def _run_qqcode(
     provider: str | None = None,
     reasoning_effort: str | None = None,
     on_candidate: Callable[[Path], None] | None = None,
+    recorder: EvidenceRecorder | None = None,
     max_turns: int = 30,
 ) -> tuple[RunResult, float]:
     """Run QQCode and return (RunResult, duration_ms).
@@ -1186,6 +1210,17 @@ def _run_qqcode(
             observer_elapsed += time.monotonic() - started
 
     candidate_observer = observe_candidate if on_candidate is not None else None
+
+    # Per-turn evidence. `run_task` already excludes observer time from the
+    # duration it persists, so recording does not inflate measured agent latency.
+    event_observer = recorder.record_event if recorder is not None else None
+
+    def record_checkpoint(label: str, turn: int, root: Path) -> None:
+        assert recorder is not None
+        recorder.checkpoint(label, root, turn=turn)
+
+    checkpoint_observer = record_checkpoint if recorder is not None else None
+
     try:
         result = run_task(
             task=statement,
@@ -1197,7 +1232,9 @@ def _run_qqcode(
             model=model,
             reasoning_effort=reasoning_effort,
             trace_store=store,
+            on_event=event_observer,
             on_candidate=candidate_observer,
+            on_checkpoint=checkpoint_observer,
             max_turns=max_turns,
         )
     finally:
@@ -1280,24 +1317,32 @@ def _run_one(
                 passed=False, output=f"[eval error: {exc}]"
             )
 
+    # Opened before the run and closed in `finally`, so an exception mid-run
+    # still leaves the events and candidate patches already on disk.
+    recorder = EvidenceRecorder(run_dir)
     try:
-        result, duration_ms = _run_qqcode(
-            statement=fixture.agent_statement,
-            workspace=workspace,
-            mode=qqcode_mode,
-            config=config,
-            results_dir=run_dir,
-            model=model,
-            provider=provider,
-            reasoning_effort=reasoning_effort,
-            on_candidate=evaluate_candidate,
-            max_turns=max_turns,
-        )
-    except Exception as exc:
-        base.error = f"agent error: {exc}"
-        base.mode_used = "error"
-        base.incident_type = _classify_agent_exception(exc)
-        return base
+        try:
+            result, duration_ms = _run_qqcode(
+                statement=fixture.agent_statement,
+                workspace=workspace,
+                mode=qqcode_mode,
+                config=config,
+                results_dir=run_dir,
+                model=model,
+                provider=provider,
+                reasoning_effort=reasoning_effort,
+                on_candidate=evaluate_candidate,
+                recorder=recorder,
+                max_turns=max_turns,
+            )
+        except Exception as exc:
+            base.error = f"agent error: {exc}"
+            base.mode_used = "error"
+            base.incident_type = _classify_agent_exception(exc)
+            _apply_evidence(base, recorder)
+            return base
+    finally:
+        recorder.close()
 
     # Extract ledger metrics
     ledger = result.ledger
@@ -1319,6 +1364,7 @@ def _run_one(
     base.retried_calls = s.get("retried_calls", 0)
     base.structured_output_errors = s.get("structured_output_errors", 0)
     base.duration_ms = duration_ms
+    _apply_evidence(base, recorder)
 
     # FastPath tracking from trace DB (if available)
     try:
