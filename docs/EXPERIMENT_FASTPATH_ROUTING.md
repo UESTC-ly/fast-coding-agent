@@ -1,7 +1,8 @@
 # FastPath 路由与任务完成实验
 
 更新日期：2026-08-10
-状态：在线实验暂停；本轮没有重新探测 API/模型可用性，也没有发起模型调用。
+状态：历史效果结果冻结；新 v3 全量模型实验尚未运行。2026-08-10 已完成
+`anthropic / claude-sonnet-5` live smoke 和 8-task 双向 fixture 预检。
 
 ## 1. 实验要回答什么
 
@@ -32,7 +33,7 @@ FastPath 命中率不是产品目标，也不要求简单或中等任务全部�
 一个重要边界：FastPath 一旦被系统判定成功，就会终止运行，不再给 FullAgent
 兜底机会。因此“FastPath 命中但 acceptance 失败”是假阳性，不是兜底失败。
 
-## 3. 当前正式样本与源码边界
+## 3. 历史正式样本与源码边界
 
 本轮正式样本只包含 2 个 fixture（`saferepr`、`skipif`）和 2 个模型，均为简单或中等任务，共 36 条 `automatic` 运行。
 
@@ -56,7 +57,27 @@ FastPath 命中率不是产品目标，也不要求简单或中等任务全部�
 `qqcode-verify-20260810-063530`、`qqcode-verify-20260810-063602`。
 较早的 2 条 smoke 运行因后续源码/报告修复而没有合并到正式分母。
 
-## 4. 当前结果：按难度统计
+### 3.1 新 v3 输入与仪器边界
+
+新的默认 suite 有 20 个任务：简单 8、中等 7、复杂 5。derivability 审计后有 9 个
+measurable fixture；其中 `click-borrowed-pager-stdout` 仍在 Python 3.9 +
+`toml==0.10.2` 的测试启动阶段崩溃，因此当前模型候选是 8 个：简单 2、中等 3、复杂 3。
+
+这 8 个候选在 clean HEAD `10d43c8990f23da3099ec0996fbefdf607c94b7b` 上完成双向预检：
+baseline 8/8 失败、pinned reference 8/8 通过，结构审计 8/8 complete、0 issue。
+收据为
+[plan.json](../benchmarks/results/qqcode-verify-20260810-131411-756928/plan.json)、
+[audit.json](../benchmarks/results/qqcode-verify-20260810-131411-756928/audit.json) 和
+[report.md](../benchmarks/results/qqcode-verify-20260810-131411-756928/report.md)。
+
+同一 HEAD 上的 live smoke 也通过：5/5 checks、4 calls、0 retry、
+0 structured-output error，见
+[JSON 收据](../benchmarks/results/qqcode-smoke-20260810-131319.json)。
+
+这些只证明实验输入和指定 provider/model 的基本链路可用，**不是任务完成数据**。
+新的 8-task 模型实验仍未启动。
+
+## 4. 历史窄样本结果：按难度统计
 
 | 难度 | automatic 总数 | FastPath 命中 | FastPath 完成 | 直接 FullAgent 完成 | FullAgent 兜底完成 | API/模型事故 | 观察到的总体完成 | 排除事故后的 Agent 完成 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -126,21 +147,26 @@ ledger。L1 契约失效会使用既有路由 fallback；如果后续路径完�
 
 ## 6. 复杂任务目前能回答到哪里
 
-当前正式 36 条样本没有复杂任务，因此不存在可报告的当前复杂任务完成率或 FastPath 命中率。
+历史正式 36 条样本没有复杂任务，因此不存在可报告的复杂任务完成率或 FastPath 命中率。
+
+v3 已准备 3 个通过双向预检的复杂 fixture，但还没有模型 trajectory；预检通过不能写成
+FullAgent 完成。因此复杂任务完成率仍是“未测”，FastPath 仍应标为“不适用”。
 
 一个不同指纹的历史 `importlib` 小样本是 FullAgent 0/3。每个模型只有 1 条运行，
 只能作为失败案例保留，不能外推为复杂任务总体完成率，也不能与当前简单/中等样本合并。
 
 ## 7. 已知限制与不可恢复数据
 
-- 当前正式样本只有 2 个 fixture、2 个模型，且包含重复运行；它不是任务总体的代表性抽样。
+- 历史正式样本只有 2 个 fixture、2 个模型，且包含重复运行；它不是任务总体的代表性抽样。
 - 旧 acceptance 门控曾使 21 条失败候选在 shadow 被丢弃前没有接受隐藏测试；旧候选已不存在，无法追测。
 - 新仪器已为未来 trace 增加 `tokens_subagent`，但历史 606,917 token 的阶段归因缺口无法可靠回填；旧迁移行只能默认为 0。
 - 新仪器已为未来结构化响应异常增加 typed error 和 trace/report 计数，但历史收据没有该字段，不能可靠回填。
-- 当前没有正式复杂任务批次。
-- 当前仪器工作树的完整离线测试实测为 774 passed / 2 xfailed；这只证明离线代码检查，不能证明 API/模型已经恢复。
-- API/模型可用性未重新确认且用户未授权恢复在线测试前，不扩样，也不运行可选的
-  `opus-5 + skipif --mode full --max-turns 50`。
+- 当前没有正式复杂任务模型批次。
+- 当前实现的完整离线测试实测为 791 passed / 2 xfailed；这只证明离线代码检查。
+- live smoke 只验证 `anthropic / claude-sonnet-5` 的 adapter、billing、structured output、
+  tool call 和 routing；不覆盖 repo provisioning 或隐藏 acceptance。
+- 新 v3 批次必须显式排除尚未 ready 的 `click-borrowed-pager-stdout`，同时让排除项进入
+  `plan.json`；不能通过修改 derivability 隐藏环境问题。
 
 ## 8. 本文不作出的结论
 
