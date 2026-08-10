@@ -26,10 +26,10 @@ from rich.syntax import Syntax
 
 from qqcode.config import Config
 from qqcode.conversation import build_context
-from qqcode.events import AgentEvent, EventCallback
 from qqcode.memory.session import SessionRecord, SessionStore, TurnRecord
 from qqcode.memory.trace import TraceStore
 from qqcode.orchestrator import Mode, RunResult, run_task
+from qqcode.progress import ProgressRenderer, make_progress_renderer
 from qqcode.review import ChangeReview, ConfirmCallback
 from qqcode.undo import UndoConflictError, UndoSnapshot, apply_undo, plan_undo
 
@@ -97,15 +97,25 @@ def render_review(review: ChangeReview, console: Console) -> None:
 def make_confirm(
     console: Console,
     on_accept: Callable[[ChangeReview], None] | None = None,
+    before_render: Callable[[], None] | None = None,
 ) -> ConfirmCallback:
     """Build the confirm callback that asks the person to accept a change.
 
     Args:
         on_accept: Notified with the review the user approved, before it is
             finalized. The REPL uses this to capture an undo snapshot.
+        before_render: Run once before anything is printed. The REPL retires the
+            progress spinner here, because this callback fires *inside*
+            `run_task`: a live spinner would otherwise overwrite the diff the
+            person is being asked to approve. It cannot be left to the caller's
+            `finally`, and it cannot rely on the `finish` event either — the
+            graph emits that only for `max_turns` and `explicit`, not for either
+            `stuck` path.
     """
 
     def confirm(review: ChangeReview) -> bool:
+        if before_render is not None:
+            before_render()
         render_review(review, console)
         if review.is_empty():
             # Nothing to apply; finalizing an empty change is a no-op that would
@@ -123,39 +133,6 @@ def make_confirm(
         return accepted
 
     return confirm
-
-
-def make_event_renderer(console: Console) -> EventCallback:
-    """Build the callback that shows the agent's work as it happens.
-
-    Only `tool_end` is rendered, not `tool_start`: the graph is synchronous, so a
-    start line would be followed by its own end line with nothing in between,
-    doubling the output to say the same thing. Errors are marked, because a
-    failing tool call is the signal that the agent is about to change approach —
-    or to get stuck.
-    """
-    icons = {
-        "read_file": "read",
-        "list_files": "list",
-        "grep": "grep",
-        "write_file": "write",
-        "edit_file": "edit",
-        "run_command": "run",
-        "read_skill": "skill",
-        "read_artifact": "artifact",
-        "spawn_subagent": "spawn",
-    }
-
-    def render(event: AgentEvent) -> None:
-        if event.kind == "tool_end":
-            label = icons.get(event.tool, event.tool)
-            mark = "[red]✗[/red]" if event.is_error else "[green]·[/green]"
-            detail = f" [dim]{event.detail}[/dim]" if event.detail else ""
-            console.print(f"  {mark} [cyan]{label}[/cyan]{detail}")
-        elif event.kind == "assistant_text":
-            console.print(f"  [dim]{event.detail}[/dim]")
-
-    return render
 
 
 def _describe(result: RunResult) -> str:
@@ -195,7 +172,18 @@ def run_repl(
     undo_stack: list[UndoSnapshot] = []
     pending: list[ChangeReview] = []
 
-    confirm = make_confirm(console, on_accept=pending.append)
+    # Holds the turn currently in flight, so `confirm` can retire its spinner.
+    # A one-slot list rather than a rebuilt closure: `confirm` is passed to
+    # `run_task` once per turn but its other captures never change.
+    active: list[ProgressRenderer] = []
+
+    def retire_spinner() -> None:
+        for renderer in active:
+            renderer.close()
+
+    confirm = make_confirm(
+        console, on_accept=pending.append, before_render=retire_spinner
+    )
 
     session = resume or SessionRecord(
         repo=str(repo.resolve()), base_commit=current_commit(repo)
@@ -204,7 +192,7 @@ def run_repl(
     if resume is not None:
         _print_resume_header(session, console)
     else:
-        console.print(f"[bold]qqcode[/bold] — conversational mode  [dim]({repo})[/dim]")
+        console.print(f"[bold]qqcodecli[/bold] — conversational mode  [dim]({repo})[/dim]")
         console.print(f"[dim]session {session.short_id}[/dim]")
     console.print(
         "[dim]Describe a task, /undo to reverse the last one, /exit to leave. "
@@ -237,6 +225,8 @@ def run_repl(
             continue
 
         pending.clear()
+        on_event, renderer = make_progress_renderer(console, max_turns=max_turns)
+        active[:] = [renderer]
         try:
             result = run_task(
                 task,
@@ -251,7 +241,7 @@ def run_repl(
                 confirm=confirm,
                 seed="worktree",      # turn N builds on turn N-1
                 history=build_context(session.turns).text,
-                on_event=make_event_renderer(console),
+                on_event=on_event,
             )
         except KeyboardInterrupt:
             # The shadow was discarded by the workspace context manager and
@@ -265,6 +255,13 @@ def run_repl(
             console.print(f"[red]Error:[/red] {type(exc).__name__}: {exc}")
             record(TurnRecord(task=task, outcome="failed"))
             continue
+        finally:
+            # Backstop for the paths `confirm` never reaches: an exception,
+            # Ctrl-C, or a run that ends without ever proposing a change. A
+            # spinner left live keeps a rich display attached to the terminal
+            # and garbles every line printed afterwards.
+            renderer.close()
+            active.clear()
 
         outcome = _describe(result)
         if outcome == "accepted" and pending:
@@ -283,7 +280,7 @@ def run_repl(
                 summary=result.reasoning,
             )
         )
-        _report_turn(result, outcome, console)
+        _report_turn(result, outcome, console, work=renderer.summary())
 
     _report_session(session, console)
     return session
@@ -357,7 +354,19 @@ def _handle_undo(
         )
 
 
-def _report_turn(result: RunResult, outcome: str, console: Console) -> None:
+def _report_turn(
+    result: RunResult, outcome: str, console: Console, *, work: str = ""
+) -> None:
+    """Report the turn's outcome, and what it cost to reach it.
+
+    Args:
+        work: The progress renderer's tally of turns and tool calls. Shown on
+            failure as well as success, because a failed turn's effort is
+            precisely what tells the person whether to retry or rephrase.
+    """
+    tokens = result.ledger.summary().get("automatic_total", 0)
+    cost = f"{work}, {tokens:,} tokens" if work else f"{tokens:,} tokens"
+
     if outcome == "accepted":
         console.print(
             f"[green]✅ Applied[/green] [dim]({result.mode_used}, "
@@ -370,11 +379,13 @@ def _report_turn(result: RunResult, outcome: str, console: Console) -> None:
         if result.error:
             console.print(f"[dim]{result.error[:300]}[/dim]")
 
+    console.print(f"[dim]{cost}[/dim]")
+
 
 def _print_resume_header(session: SessionRecord, console: Console) -> None:
     """Recall where the conversation stood, without redisplaying everything."""
     console.print(
-        f"[bold]qqcode[/bold] — resumed session [cyan]{session.short_id}[/cyan]  "
+        f"[bold]qqcodecli[/bold] — resumed session [cyan]{session.short_id}[/cyan]  "
         f"[dim]({session.repo})[/dim]"
     )
     if not session.turns:
@@ -405,5 +416,5 @@ def _report_session(session: SessionRecord, console: Console) -> None:
         f"{session.total_tokens:,} tokens.[/dim]"
     )
     console.print(
-        f"[dim]Resume with:[/dim] qqcode --chat --resume {session.short_id}"
+        f"[dim]Resume with:[/dim] qqcodecli --chat --resume {session.short_id}"
     )
