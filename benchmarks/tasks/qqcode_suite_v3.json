@@ -9,5 +9,43 @@
   "task_files": [
     "real_tasks_v2.json",
     "real_tasks_expansion_v1.json"
-  ]
+  ],
+  "runtime_overrides": {
+    "flask-config-file-mode": {
+      "runtime_packages": [
+        "pytest==7.2.0",
+        "Werkzeug==2.2.3",
+        "Jinja2==3.1.2",
+        "itsdangerous==2.1.2",
+        "click==8.1.3",
+        "pluggy==1.0.0",
+        "iniconfig==1.1.1",
+        "packaging==21.3"
+      ]
+    },
+    "click-path-byteswarning": {
+      "runtime_key": "click-8.4-py313",
+      "runtime_python": "3.13",
+      "runtime_packages": [
+        "pytest==9.0.2"
+      ]
+    },
+    "pytest-assertion-rewrite-number-docstring": {
+      "runtime_packages": [
+        "pytest==6.2.5",
+        "attrs==21.4.0",
+        "iniconfig==1.1.1",
+        "more-itertools==8.14.0",
+        "packaging==21.3",
+        "pluggy==0.13.1",
+        "py==1.11.0",
+        "toml==0.10.2",
+        "setuptools==65.5.1",
+        "setuptools-scm==6.4.2",
+        "tomli==2.0.2",
+        "wheel==0.45.1",
+        "exceptiongroup==1.2.2"
+      ]
+    }
+  }
 }

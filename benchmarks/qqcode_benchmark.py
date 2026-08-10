@@ -69,6 +69,11 @@ DERIVABILITY_VERDICTS = frozenset(
     {"derivable", "not_derivable", "whole_file_granularity", "unverified"}
 )
 MEASURABLE_VERDICT = "derivable"
+# The shared v2 manifest is a read-only symlink. Suites may repair local runtime
+# metadata, but this allowlist deliberately prevents prompt or acceptance changes.
+RUNTIME_OVERRIDE_FIELDS = frozenset(
+    {"runtime_key", "runtime_python", "runtime_packages", "runtime_environment"}
+)
 
 
 def _load_task_bundle(path: Path) -> tuple[list[dict[str, Any]], list[Path]]:
@@ -96,6 +101,26 @@ def _load_task_bundle(path: Path) -> tuple[list[dict[str, Any]], list[Path]]:
     duplicates = sorted(task_id for task_id in set(ids) if ids.count(task_id) > 1)
     if duplicates:
         raise ValueError(f"duplicate task ids across manifests: {duplicates}")
+
+    overrides = data.get("runtime_overrides", {})
+    if not isinstance(overrides, dict):
+        raise ValueError(f"{manifest}: runtime_overrides must be an object")
+    by_id = {task["id"]: task for task in tasks}
+    unknown_overrides = sorted(set(overrides) - set(by_id))
+    if unknown_overrides:
+        raise ValueError(f"unknown runtime override ids: {unknown_overrides}")
+    for task_id, override in overrides.items():
+        if not isinstance(override, dict):
+            raise ValueError(f"{task_id}: runtime override must be an object")
+        unsupported = sorted(set(override) - RUNTIME_OVERRIDE_FIELDS)
+        if unsupported:
+            raise ValueError(
+                f"{task_id}: unsupported runtime override fields: {unsupported}"
+            )
+        fixture = by_id[task_id].get("fixture")
+        if not isinstance(fixture, dict):
+            raise ValueError(f"{task_id}: runtime override requires fixture metadata")
+        fixture.update(override)
     return tasks, inputs
 
 

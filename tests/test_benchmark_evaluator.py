@@ -66,6 +66,62 @@ class TestBenchmarkEntryPointReceipts:
             (tmp_path / "extra.json").absolute(),
         ]
 
+    def test_composed_suite_applies_local_runtime_overrides(
+        self, tmp_path: Path
+    ) -> None:
+        base = tmp_path / "base.json"
+        base.write_text(
+            '{"tasks": [{"id": "base", "category": "simple", '
+            '"fixture": {"runtime_key": "shared", '
+            '"runtime_packages": ["pytest==7.2.0"]}}]}'
+        )
+        suite = tmp_path / "suite.json"
+        suite.write_text(
+            '{"task_files": ["base.json"], "runtime_overrides": {'
+            '"base": {"runtime_key": "local", '
+            '"runtime_packages": ["pytest==7.2.0", "click==8.1.3"]}}}'
+        )
+
+        tasks, _inputs = bench._load_task_bundle(suite)
+
+        assert tasks[0]["category"] == "simple"
+        assert tasks[0]["fixture"] == {
+            "runtime_key": "local",
+            "runtime_packages": ["pytest==7.2.0", "click==8.1.3"],
+        }
+        assert json.loads(base.read_text())["tasks"][0]["fixture"] == {
+            "runtime_key": "shared",
+            "runtime_packages": ["pytest==7.2.0"],
+        }
+
+    def test_composed_suite_rejects_runtime_override_for_unknown_task(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "base.json").write_text('{"tasks": [{"id": "base"}]}')
+        suite = tmp_path / "suite.json"
+        suite.write_text(
+            '{"task_files": ["base.json"], '
+            '"runtime_overrides": {"missing": {"runtime_key": "local"}}}'
+        )
+
+        with pytest.raises(ValueError, match="unknown runtime override ids"):
+            bench._load_task_bundle(suite)
+
+    def test_composed_suite_rejects_non_runtime_override_field(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "base.json").write_text(
+            '{"tasks": [{"id": "base", "fixture": {}}]}'
+        )
+        suite = tmp_path / "suite.json"
+        suite.write_text(
+            '{"task_files": ["base.json"], '
+            '"runtime_overrides": {"base": {"acceptance_command": ["true"]}}}'
+        )
+
+        with pytest.raises(ValueError, match="unsupported runtime override fields"):
+            bench._load_task_bundle(suite)
+
     def test_execute_requires_explicit_provider_and_model(self) -> None:
         with pytest.raises(SystemExit):
             bench._parse_args(["--execute"])

@@ -59,16 +59,16 @@
       "note": "acceptance_command runs all of testing/test_skipping.py; any unrelated failure in that file scores the task 0."
     },
     "flask-config-file-mode": {
-      "verdict": "unverified",
-      "note": "Assertion not readable offline: the flask bare-repo cache holds 1 commit and the test arrives via the SWE-bench test_patch. Needs network to audit."
+      "verdict": "derivable",
+      "note": "The hidden test calls Config.from_file with tomllib.load and text=False, then checks the loaded values. That directly exercises the statement's binary file-mode requirement for TOML loaders."
     },
     "click-path-byteswarning": {
-      "verdict": "unverified",
-      "note": "Assertion not readable offline: the click bare-repo cache holds 2 commits. Needs network to audit."
+      "verdict": "derivable",
+      "note": "The hidden test runs Click Path conversion for str and bytes dash/empty values under python -bb and requires no BytesWarning, exactly matching the statement."
     },
     "pytest-assertion-rewrite-number-docstring": {
-      "verdict": "unverified",
-      "note": "Assertion not readable offline: the commit introducing the test is absent from the 12-commit pytest bare-repo cache. Needs network to audit."
+      "verdict": "derivable",
+      "note": "The hidden test places numeric literal 0 at the start of a module and requires assertion rewriting to collect and run it successfully, exactly matching the statement."
     },
     "pytest-changed-cwd-failure-path": {
       "verdict": "not_derivable",
