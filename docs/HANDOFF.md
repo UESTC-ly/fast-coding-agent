@@ -98,7 +98,8 @@ tier。任何 recovered `structured_output_errors` 都会使 smoke 失败。可�
 
 ## 3. v4 任务集
 
-默认入口已切换到本仓的 `benchmarks/tasks/qqcode_suite_v4.json`。它仍组合两个清单：
+默认入口已切换到本仓的 `benchmarks/tasks/qqcode_suite_v4.json`。完整的逐任务清单、来源、
+可推导性和预检状态见 [v4 任务集报告](TASKSET_REPORT.md)。它仍组合两个清单：
 
 - `real_tasks_v2.json`：指向 `claude-engineer` 的 symlink，保持只读；
 - `real_tasks_expansion_v1.json`：本仓新增的 5 个 pinned fixture。
