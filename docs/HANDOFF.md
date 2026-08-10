@@ -38,7 +38,9 @@ benchmark**，所以没有新的简单、中等、复杂任务完成率，也不
   分层指标和 v3 任务集；
 - `10d43c8990f23da3099ec0996fbefdf607c94b7b`：可持久化的 live smoke JSON 收据；
 - `9ed84eed1a86e1cd508c3eeb8ffa0d93b9a9eff1`：补审 3 个原有任务并以 runtime-only
-  override 将 clean 候选集从 8 扩到 11。
+  override 将 clean 候选集从 8 扩到 11；
+- `43c56c355851df1fee25f6760fe56ad53fd54f7a`：以版本化 replacement 修复 7 个题面或
+  acceptance 有缺陷的任务，默认候选集扩到 18。
 
 用户已说明 API 恢复；本轮又对一个明确组合做了实测：
 `anthropic / claude-sonnet-5` 的 smoke 通过。这个事实只覆盖该 provider/model 组合，不能外推
@@ -94,58 +96,62 @@ tier。任何 recovered `structured_output_errors` 都会使 smoke 失败。可�
 写入不含 credential 的 JSON，记录 checks、ledger、时间和前后源码指纹；运行期间源码变化
 也会使 gate 失败。
 
-## 3. v3 任务集
+## 3. v4 任务集
 
-默认入口是本仓的 `benchmarks/tasks/qqcode_suite_v3.json`。它只组合两个清单：
+默认入口已切换到本仓的 `benchmarks/tasks/qqcode_suite_v4.json`。它仍组合两个清单：
 
-- `real_tasks_v2.json`：仍是指向 `claude-engineer` 的 symlink，只读；
-- `real_tasks_expansion_v1.json`：本仓新增 5 个 pinned fixture。
+- `real_tasks_v2.json`：指向 `claude-engineer` 的 symlink，保持只读；
+- `real_tasks_expansion_v1.json`：本仓新增的 5 个 pinned fixture。
 
-suite 另有 3 条本地 runtime override，用于补齐共享清单未声明的上游测试依赖。override
-只允许修改 `runtime_key`、Python、package 和 environment，不能修改题面、难度或 acceptance
-command；共享 symlink 没有被写入。
+v4 没有改写共享任务，而是用通用 `task_replacements` 在加载时以新 ID 替换 7 个旧定义。
+replacement 继承 repository、base commit、allowed paths、runtime 和难度，只允许改题面、
+聚焦 acceptance command，以及本地隐藏 test patch 的来源字段；不能借修题目的机会重新标难度。
+4 个语义化本地 test patch 同时校验原 SWE-bench test patch SHA 和本地 patch SHA，并作为
+独立输入写入 `plan.json`。本地 patch 不能越出 suite 目录，也不能是 symlink。
 
 当前任务分布：
 
 | 难度 | 全部任务 | Derivable | 当前可进入模型批次（derivable + ready） |
 | --- | ---: | ---: | ---: |
-| 简单 | 8 | 3 | 3 |
-| 中等 | 7 | 6 | 5 |
-| 复杂 / `full_only` | 5 | 3 | 3 |
-| 合计 | 20 | 12 | 11 |
+| 简单 | 8 | 7 | 7 |
+| 中等 | 7 | 7 | 6 |
+| 复杂 / `full_only` | 5 | 5 | 5 |
+| 合计 | 20 | 19 | 18 |
 
-新增任务：
+已修复的 7 个任务：
 
-| 任务 | 难度 | 双向预检 | Derivability |
+| 新任务 ID | 难度 | 修复的测量缺陷 | 双向预检 |
 | --- | --- | --- | --- |
-| `pytest-changed-cwd-failure-path` | 简单 | 通过 | `not_derivable`：题面要相对原始目录，隐藏测试固定为绝对路径 |
-| `pylint-punctuation-note-tag` | 简单 | 通过 | `derivable` |
-| `django-formset-nonform-css-class` | 中等 | 通过 | `derivable` |
-| `pytest-unroll-all-assertion` | 复杂 | 通过 | `derivable` |
-| `django-validationerror-equality-hash` | 复杂 | 通过 | `derivable` |
+| `pytest-safe-tmp-user-name-repaired-v1` | 简单 | 不再要求参考实现专属的 `pytest-of-unknown` 字面量，只要求得到可用目录 | 通过 |
+| `pytest-excinfo-str-repr-repaired-v1` | 简单 | 题面改为 `str(ExceptionInfo) == repr(ExceptionInfo)`，删除 `tblen=4` 魔数 | 通过 |
+| `pytest-junitxml-hostname-timestamp-repaired-v1` | 简单 | 从整个 JUnit XML 文件收窄到 hostname/timestamp 两个目标测试 | 通过 |
+| `pytest-xfail-skip-mark-location-repaired-v1` | 中等 | 要求两种模式都指向测试文件，隐藏行号改为通配 | 通过 |
+| `pytest-fixture-scope-display-repaired-v1` | 复杂 | 从整个 fixtures 文件收窄到 normal/verbose 两个目标测试 | 通过 |
+| `pytest-module-skip-message-repaired-v1` | 复杂 | 修正参数名为 `allow_module_level`，收窄到单个消息测试 | 通过 |
+| `pytest-changed-cwd-failure-path-repaired-v1` | 简单 | 接受原始目录相对路径或绝对路径，拒绝相对已改变 cwd 的路径 | 通过 |
 
-2026-08-10 联网读取原先缺失的隐藏 test patch 后，3 个原有 `unverified` fixture 均确认
-题面可推导且使用单一目标测试：`flask-config-file-mode`、`click-path-byteswarning`、
-`pytest-assertion-rewrite-number-docstring`。补齐它们在上游基线中声明的 runtime 依赖后，三者
-分别通过 baseline-fail/reference-pass；没有修改题面、测试命令或验收逻辑。
+难度列继承旧任务，修 fixture 时没有重新分类。尤其两个原 `full_only` 任务是否足以代表
+“复杂任务”尚未做独立难度审计；正式解释三档模型结果前必须保留这个边界。
 
-12 个 derivable fixture 中，只有 `click-borrowed-pager-stdout` 仍不 ready：Python 3.9 下
+`click-borrowed-pager-stdout` 仍是唯一 derivable 但不 ready 的任务：Python 3.9 下
 `toml==0.10.2` 在测试执行前抛 `IndexError`。这仍是环境/fixture 事故，不是 Agent 失败；
 不修改该 fixture，也不把它改成 not_derivable。进入模型批次时必须用通用参数显式排除，
 并让排除项进入 plan 收据。
 
 当前 clean-HEAD 预检收据：
 
-- 批次：`qqcode-verify-20260810-140257-648878`；
-- HEAD：`9ed84eed1a86e1cd508c3eeb8ffa0d93b9a9eff1`，`dirty=false`；
-- 结果：11/11 baseline failed、11/11 reference passed、11/11 ready；
-- audit：`complete`，11 scheduled / 11 completed，0 issue；
-- plan SHA-256：`b38dacb9247e5717380e0daa3074115383638cbf0fa07b5683fc9e19b6aaf1f7`；
-- 本地文件：[report.md](../benchmarks/results/qqcode-verify-20260810-140257-648878/report.md)、
-  [plan.json](../benchmarks/results/qqcode-verify-20260810-140257-648878/plan.json)、
-  [audit.json](../benchmarks/results/qqcode-verify-20260810-140257-648878/audit.json)。
+- 批次：`qqcode-verify-20260810-144500-324295`；
+- HEAD：`43c56c355851df1fee25f6760fe56ad53fd54f7a`，`dirty=false`；
+- 结果：18/18 baseline failed、18/18 reference passed、18/18 ready；
+- audit：`complete`，18 scheduled / 18 completed，0 issue；
+- plan SHA-256：`efeba8a191be75c375e7d559e952a4d214ac1e615eb59eabb73e1f19b5d8cee9`；
+- plan 输入：v4 suite、两个任务清单和 4 个本地 test patch，共 7 个冻结输入；
+- 本地文件：[report.md](../benchmarks/results/qqcode-verify-20260810-144500-324295/report.md)、
+  [plan.json](../benchmarks/results/qqcode-verify-20260810-144500-324295/plan.json)、
+  [audit.json](../benchmarks/results/qqcode-verify-20260810-144500-324295/audit.json)。
 
-`benchmarks/results/` 被 Git 忽略；这些是本机收据，不会随 push 发布。
+`benchmarks/results/` 被 Git 忽略；这些是本机收据，不会随 push 发布。旧 v3 清单和收据仍
+保留为历史输入，不用于新的默认批次。
 
 ## 4. API smoke 实测
 
@@ -180,7 +186,7 @@ PATH="$PWD/.venv/bin:$PATH" .venv/bin/python scripts/smoke_test.py \
 | 复杂 | 未测 | 不适用 | 未测 | 未测 | 未测 | 未测 | 未测 |
 
 必须保留的解释：FastPath 的 1 条未完成是终止性命中后的 acceptance 假阳性，**没有**进入
-FullAgent 兜底；4 条 FullAgent 兜底完成是另外 4 条运行。这个历史样本不能回答 v3
+FullAgent 兜底；4 条 FullAgent 兜底完成是另外 4 条运行。这个历史样本不能回答 v4
 任务集上的命中率或完成率。
 
 详细来源和旧批次指纹见
@@ -188,10 +194,10 @@ FullAgent 兜底；4 条 FullAgent 兜底完成是另外 4 条运行。这个历
 
 ## 6. 下一步：新的全量模型批次
 
-当前 11 个候选在 `--mode both --cycles 1` 下每个模型计划 35 条 trajectory：
+当前 18 个候选在 `--mode both --cycles 1` 下每个模型计划 57 条 trajectory：
 
-- 3 个简单 + 5 个中等任务，各 4 条 AB/BA trajectory，共 32 条；
-- 3 个复杂 `full_only` 任务，各 1 条，共 3 条。
+- 7 个简单 + 6 个中等任务，各 4 条 AB/BA trajectory，共 52 条；
+- 5 个复杂 `full_only` 任务，各 1 条，共 5 条。
 
 单模型命令模板：
 
@@ -206,7 +212,7 @@ PATH="$PWD/.venv/bin:$PATH" .venv/bin/python benchmarks/qqcode_benchmark.py \
   --cycles 1
 ```
 
-运行器会在模型调用前再次做 11/11 双向预检。不同模型必须分别生成完整批次；不能把不同
+运行器会在模型调用前再次做 18/18 双向预检。不同模型必须分别生成完整批次；不能把不同
 HEAD、dirty hash、任务清单、模型、mode、事故口径或不完整批次手工合并。
 
 新批次结束后才能回答用户最终要求：
@@ -220,11 +226,11 @@ HEAD、dirty hash、任务清单、模型、mode、事故口径或不完整批�
 
 当前实现实测：
 
-- 全套 pytest：`794 passed, 2 xfailed`；
+- 全套 pytest：`804 passed, 2 xfailed`；
 - Ruff：`All checks passed!`；
 - mypy（`qqcode` + `benchmarks/qqcode_benchmark.py`）：`Success: no issues found in 48 source files`；
-- v3 新增 fixture：5/5 双向 ready；
-- 当前模型候选集：11/11 双向 ready，结构审计 complete；
+- v4 repaired fixture：7/7 双向 ready；
+- 当前模型候选集：18/18 双向 ready，结构审计 complete；
 - live smoke：5/5 checks，通过且有 JSON 收据。
 
 分支尚未 push。提交时使用 `.venv` PATH，禁止 `--no-verify`。
@@ -242,7 +248,7 @@ HEAD、dirty hash、任务清单、模型、mode、事故口径或不完整批�
 
 ## 9. 仍未完成
 
-- 新的 11-task 全量模型实验尚未启动；因此最新任务集的三档命中率和完成率仍是“未测”。
+- 新的 18-task 全量模型实验尚未启动；因此最新任务集的三档命中率和完成率仍是“未测”。
 - FastPath 假阳性后的安全升级机制尚未设计或实现。
 - CLI 交互菜单目前只管理 `DEFAULT_PROVIDER` 和 `DEFAULT_MODEL`；base URL 和 API key 仍通过
   项目 `.env` 或 `~/.config/qqcode/env` 配置，交互页不会写 credential。

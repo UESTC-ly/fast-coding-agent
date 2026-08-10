@@ -1,8 +1,8 @@
 # FastPath 路由与任务完成实验
 
 更新日期：2026-08-10
-状态：历史效果结果冻结；新 v3 全量模型实验尚未运行。2026-08-10 已完成
-`anthropic / claude-sonnet-5` live smoke 和 11-task 双向 fixture 预检。
+状态：历史效果结果冻结；新 v4 全量模型实验尚未运行。2026-08-10 已完成
+`anthropic / claude-sonnet-5` live smoke 和 18-task 双向 fixture 预检。
 
 ## 1. 实验要回答什么
 
@@ -57,20 +57,28 @@ FastPath 命中率不是产品目标，也不要求简单或中等任务全部�
 `qqcode-verify-20260810-063530`、`qqcode-verify-20260810-063602`。
 较早的 2 条 smoke 运行因后续源码/报告修复而没有合并到正式分母。
 
-### 3.1 新 v3 输入与仪器边界
+### 3.1 新 v4 输入与仪器边界
 
-新的默认 suite 有 20 个任务：简单 8、中等 7、复杂 5。联网补审 3 个原先 `unverified`
-fixture 后，derivability 审计确认 12 个 measurable fixture；其中
-`click-borrowed-pager-stdout` 仍在 Python 3.9 + `toml==0.10.2` 的测试启动阶段崩溃，
-因此当前模型候选是 11 个：简单 3、中等 5、复杂 3。新增的 3 个候选只补齐了上游 runtime
-依赖，没有修改题面、acceptance command 或隐藏测试。
+新的默认 suite 仍有 20 个任务：简单 8、中等 7、复杂 5。v4 以新 ID 替换 7 个有题面、
+字面断言或整文件 acceptance 缺陷的旧定义，而不是把同一问题重复加入分母。修复后有 19 个
+derivable fixture；`click-borrowed-pager-stdout` 仍在 Python 3.9 + `toml==0.10.2` 的测试
+启动阶段崩溃，因此当前模型候选是 18 个：简单 7、中等 6、复杂 5。
 
-这 11 个候选在 clean HEAD `9ed84eed1a86e1cd508c3eeb8ffa0d93b9a9eff1` 上完成双向预检：
-baseline 11/11 失败、pinned reference 11/11 通过，结构审计 11/11 complete、0 issue。
-收据为
-[plan.json](../benchmarks/results/qqcode-verify-20260810-140257-648878/plan.json)、
-[audit.json](../benchmarks/results/qqcode-verify-20260810-140257-648878/audit.json) 和
-[report.md](../benchmarks/results/qqcode-verify-20260810-140257-648878/report.md)。
+这些难度数字沿用旧任务标签；本轮只修测量有效性，没有完成独立难度复审。两个被继承为
+`full_only` 的 repaired 任务不能仅凭标签证明其本身具有复杂任务代表性。
+
+replacement 继承 pinned repository、base commit、source patch、allowed paths、runtime 和难度。
+它只允许修订题面、聚焦 acceptance command，以及本地语义 test patch 的 provenance。
+4 个本地 test patch 都同时校验固定 SWE-bench test patch SHA 和本地 SHA，并进入 plan 输入
+收据；不能越出 suite 目录或使用 symlink。该机制不包含 task id、模型名或参考输出专用的
+成功分支。
+
+这 18 个候选在 clean HEAD `43c56c355851df1fee25f6760fe56ad53fd54f7a` 上完成双向预检：
+baseline 18/18 失败、pinned reference 18/18 通过，结构审计 18/18 complete、0 issue。
+plan SHA-256 为 `efeba8a191be75c375e7d559e952a4d214ac1e615eb59eabb73e1f19b5d8cee9`，收据为
+[plan.json](../benchmarks/results/qqcode-verify-20260810-144500-324295/plan.json)、
+[audit.json](../benchmarks/results/qqcode-verify-20260810-144500-324295/audit.json) 和
+[report.md](../benchmarks/results/qqcode-verify-20260810-144500-324295/report.md)。
 
 此前 clean HEAD `10d43c8990f23da3099ec0996fbefdf607c94b7b` 上的 live smoke 通过：
 5/5 checks、4 calls、0 retry、
@@ -78,7 +86,7 @@ baseline 11/11 失败、pinned reference 11/11 通过，结构审计 11/11 compl
 [JSON 收据](../benchmarks/results/qqcode-smoke-20260810-131319.json)。
 
 这些只证明实验输入和指定 provider/model 的基本链路可用，**不是任务完成数据**。
-新的 11-task 模型实验仍未启动。
+新的 18-task 模型实验仍未启动。
 
 ## 4. 历史窄样本结果：按难度统计
 
@@ -152,7 +160,7 @@ ledger。L1 契约失效会使用既有路由 fallback；如果后续路径完�
 
 历史正式 36 条样本没有复杂任务，因此不存在可报告的复杂任务完成率或 FastPath 命中率。
 
-v3 已准备 3 个通过双向预检的复杂 fixture，但还没有模型 trajectory；预检通过不能写成
+v4 已准备 5 个通过双向预检的复杂 fixture，但还没有模型 trajectory；预检通过不能写成
 FullAgent 完成。因此复杂任务完成率仍是“未测”，FastPath 仍应标为“不适用”。
 
 一个不同指纹的历史 `importlib` 小样本是 FullAgent 0/3。每个模型只有 1 条运行，
@@ -165,10 +173,10 @@ FullAgent 完成。因此复杂任务完成率仍是“未测”，FastPath 仍�
 - 新仪器已为未来 trace 增加 `tokens_subagent`，但历史 606,917 token 的阶段归因缺口无法可靠回填；旧迁移行只能默认为 0。
 - 新仪器已为未来结构化响应异常增加 typed error 和 trace/report 计数，但历史收据没有该字段，不能可靠回填。
 - 当前没有正式复杂任务模型批次。
-- 当前实现的完整离线测试实测为 794 passed / 2 xfailed；这只证明离线代码检查。
+- 当前实现的完整离线测试实测为 804 passed / 2 xfailed；这只证明离线代码检查。
 - live smoke 只验证 `anthropic / claude-sonnet-5` 的 adapter、billing、structured output、
   tool call 和 routing；不覆盖 repo provisioning 或隐藏 acceptance。
-- 新 v3 批次必须显式排除尚未 ready 的 `click-borrowed-pager-stdout`，同时让排除项进入
+- 新 v4 批次必须显式排除尚未 ready 的 `click-borrowed-pager-stdout`，同时让排除项进入
   `plan.json`；不能通过修改 derivability 隐藏环境问题。
 
 ## 8. 本文不作出的结论
