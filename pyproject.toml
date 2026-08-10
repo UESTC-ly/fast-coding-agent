@@ -25,7 +25,9 @@ dev = [
 ]
 
 [project.scripts]
-qqcode = "qqcode.cli:main"
+# Named `qqcodecli`, not `qqcode`: another tool already claims `qqcode` on some
+# machines, and shadowing it would make which binary runs depend on PATH order.
+qqcodecli = "qqcode.cli:main"
 
 [build-system]
 requires = ["hatchling"]
