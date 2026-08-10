@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -85,3 +86,40 @@ def test_main_fails_gate_when_structured_output_error_was_recovered(
     )
 
     assert code == 1
+
+
+def test_main_writes_auditable_smoke_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = CostLedger()
+    monkeypatch.setattr(smoke.Config, "from_env", lambda: object())
+    monkeypatch.setattr(
+        smoke,
+        "run_provider",
+        lambda *_args, **_kwargs: (
+            [smoke.CheckResult(name="probe", ok=True, detail="ok")],
+            ledger,
+        ),
+    )
+    output = tmp_path / "smoke.json"
+
+    code = smoke.main(
+        [
+            "--provider",
+            "openai",
+            "--model",
+            "model-x",
+            "--effort",
+            "low",
+            "--output",
+            str(output),
+        ]
+    )
+
+    receipt = json.loads(output.read_text())
+    assert code == 0
+    assert receipt["status"] == "passed"
+    assert receipt["provider"] == "openai"
+    assert receipt["model"] == "model-x"
+    assert receipt["checks"] == [{"name": "probe", "ok": True, "detail": "ok"}]
+    assert receipt["source_pre"] == receipt["source_post"]

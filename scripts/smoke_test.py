@@ -21,8 +21,14 @@ from __future__ import annotations
 import argparse
 import sys
 import traceback
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 
+from benchmarks.qqcode_benchmark_audit import (
+    capture_git_fingerprint,
+    write_json_atomic,
+)
 from qqcode.config import Config
 from qqcode.models.factory import build_client, uniform_tiers
 from qqcode.models.protocol import (
@@ -228,6 +234,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Reasoning effort forwarded to the provider adapter",
     )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Optional atomic JSON receipt path (API keys are never recorded)",
+    )
     return parser.parse_args(argv)
 
 
@@ -258,6 +269,10 @@ def run_provider(
 def main(argv: list[str] | None = None) -> int:
     """Run the smoke test; returns a process exit code."""
     args = parse_args(argv)
+    project_root = Path(__file__).resolve().parents[1]
+    started_at = datetime.now(UTC).isoformat()
+    source_pre = capture_git_fingerprint(project_root) if args.output else None
+    source_post: dict[str, object] | None = None
     config = Config.from_env()
     all_ok = True
 
@@ -271,6 +286,25 @@ def main(argv: list[str] | None = None) -> int:
         )
     except Exception as exc:
         print(f"  SETUP FAILED  {type(exc).__name__}: {exc}")
+        if args.output:
+            source_post = capture_git_fingerprint(project_root)
+            write_json_atomic(
+                args.output,
+                {
+                    "schema_version": 1,
+                    "status": "failed",
+                    "provider": args.provider,
+                    "model": args.model,
+                    "reasoning_effort": args.effort,
+                    "started_at": started_at,
+                    "finished_at": datetime.now(UTC).isoformat(),
+                    "source_pre": source_pre,
+                    "source_post": source_post,
+                    "checks": [],
+                    "ledger": None,
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
         return 1
 
     for result in results:
@@ -294,6 +328,31 @@ def main(argv: list[str] | None = None) -> int:
             f"{contract_errors} recovered violation(s)"
         )
         all_ok = False
+
+    source_post = capture_git_fingerprint(project_root) if args.output else None
+    if source_pre is not None and source_post != source_pre:
+        print("  [FAIL] source fingerprint changed during smoke run")
+        all_ok = False
+
+    if args.output:
+        write_json_atomic(
+            args.output,
+            {
+                "schema_version": 1,
+                "status": "passed" if all_ok else "failed",
+                "provider": args.provider,
+                "model": args.model,
+                "reasoning_effort": args.effort,
+                "started_at": started_at,
+                "finished_at": datetime.now(UTC).isoformat(),
+                "source_pre": source_pre,
+                "source_post": source_post,
+                "checks": [asdict(result) for result in results],
+                "ledger": summary,
+                "error": None,
+            },
+        )
+        print(f"  receipt: {args.output}")
 
     print(
         "\nNOTE: repository provisioning and hidden acceptance are NOT covered.\n"
