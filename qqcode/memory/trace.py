@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS traces (
     tokens_total INTEGER NOT NULL DEFAULT 0,
     model_calls INTEGER NOT NULL DEFAULT 0,
     retried_calls INTEGER NOT NULL DEFAULT 0,
+    structured_output_errors INTEGER NOT NULL DEFAULT 0,
     skills_used_json TEXT NOT NULL DEFAULT '[]',
     turns_used INTEGER NOT NULL DEFAULT 0,
     finish_summary TEXT NOT NULL DEFAULT ''
@@ -66,7 +67,7 @@ INSERT INTO traces (
     fastpath_attempted, fastpath_success, fastpath_reason,
     final_success, mode_used, finish_reason,
     tokens_routing, tokens_fastpath, tokens_fullagent, tokens_subagent, tokens_total,
-    model_calls, retried_calls,
+    model_calls, retried_calls, structured_output_errors,
     skills_used_json, turns_used, finish_summary
 ) VALUES (
     :id, :task_hash, :task_snippet, :timestamp, :duration_ms,
@@ -76,7 +77,7 @@ INSERT INTO traces (
     :fastpath_attempted, :fastpath_success, :fastpath_reason,
     :final_success, :mode_used, :finish_reason,
     :tokens_routing, :tokens_fastpath, :tokens_fullagent, :tokens_subagent, :tokens_total,
-    :model_calls, :retried_calls,
+    :model_calls, :retried_calls, :structured_output_errors,
     :skills_used_json, :turns_used, :finish_summary
 )
 """
@@ -136,6 +137,7 @@ class TraceRecord:
     # Model invocations
     model_calls: int = 0
     retried_calls: int = 0
+    structured_output_errors: int = 0
 
     # Skills (list of skill names active during this run)
     skills_used: list[str] = field(default_factory=list)
@@ -181,6 +183,7 @@ class TraceRecord:
             "tokens_total": self.tokens_total,
             "model_calls": self.model_calls,
             "retried_calls": self.retried_calls,
+            "structured_output_errors": self.structured_output_errors,
             "skills_used_json": json.dumps(self.skills_used),
             "turns_used": self.turns_used,
             "finish_summary": self.finish_summary,
@@ -224,6 +227,7 @@ class TraceRecord:
             # than crashing the whole replay.
             model_calls=d.get("model_calls", 0),
             retried_calls=d.get("retried_calls", 0),
+            structured_output_errors=d.get("structured_output_errors", 0),
             skills_used=json.loads(d["skills_used_json"]),
             turns_used=d.get("turns_used", 0),  # .get for forward compat with old DBs
             finish_summary=d.get("finish_summary", ""),
@@ -278,6 +282,11 @@ class TraceStore:
                 conn.execute(
                     "ALTER TABLE traces ADD COLUMN "
                     "tokens_subagent INTEGER NOT NULL DEFAULT 0"
+                )
+            if "structured_output_errors" not in cols:
+                conn.execute(
+                    "ALTER TABLE traces ADD COLUMN "
+                    "structured_output_errors INTEGER NOT NULL DEFAULT 0"
                 )
             conn.commit()
             self._conn = conn

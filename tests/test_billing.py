@@ -15,19 +15,40 @@ from typing import Any
 import pytest
 
 from qqcode.models.billing import DEFAULT_RETRY, BilledClient, RetryPolicy
-from qqcode.models.errors import BudgetExhaustedError, ProviderError
+from qqcode.models.errors import BudgetExhaustedError, ProviderError, StructuredOutputError
 from qqcode.models.protocol import (
     Budget,
     Completion,
     CostLedger,
     ModelTier,
     Msg,
+    OutputSpec,
     Role,
     TextContent,
+    ToolUseContent,
     Usage,
 )
 
 MESSAGES = [Msg(role=Role.USER, content=[TextContent(text="go")])]
+
+STRUCTURED_SPEC = OutputSpec(
+    tool_name="emit_contract",
+    schema={
+        "type": "object",
+        "required": ["label", "entries"],
+        "properties": {
+            "label": {"type": "string"},
+            "entries": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["ordinal"],
+                    "properties": {"ordinal": {"type": "integer"}},
+                },
+            },
+        },
+    },
+)
 
 
 class ScriptedAdapter:
@@ -60,6 +81,21 @@ def completion(*, input_tokens: int = 100, output_tokens: int = 20) -> Completio
         content=[TextContent(text="ok")],
         stop_reason="end_turn",
         usage=Usage(input_tokens=input_tokens, output_tokens=output_tokens),
+        raw={},
+    )
+
+
+def structured_completion(payload: Any) -> Completion:
+    return Completion(
+        content=[
+            ToolUseContent(
+                id="contract_1",
+                name=STRUCTURED_SPEC.tool_name,
+                input=payload,
+            )
+        ],
+        stop_reason="tool_use",
+        usage=Usage(input_tokens=100, output_tokens=20),
         raw={},
     )
 
@@ -148,6 +184,99 @@ def test_a_shared_ledger_accumulates_across_phases() -> None:
     assert ledger.fastpath_tokens == 1800
     assert ledger.fullagent_tokens == 7200
     assert ledger.automatic_total == 9380
+
+
+# --------------------------------------------------------------------------
+# Structured-output contract instrumentation
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("payload", "invalid_path"),
+    [
+        ("not-an-object", "$"),
+        ({"entries": []}, "$.label"),
+        ({"label": 7, "entries": []}, "$.label"),
+        ({"label": "ok", "entries": [{"ordinal": "first"}]}, "$.entries[0].ordinal"),
+    ],
+)
+def test_invalid_structured_output_is_counted_from_its_schema(
+    payload: Any, invalid_path: str
+) -> None:
+    """Validation derives from OutputSpec, not a task, model, or known field name."""
+    ledger = CostLedger()
+    adapter = ScriptedAdapter([structured_completion(payload)])
+    client = BilledClient(adapter, ledger=ledger, retry_policy=no_sleep_policy())
+
+    with pytest.raises(StructuredOutputError) as info:
+        client.invoke(MESSAGES, output_spec=STRUCTURED_SPEC, phase="routing")
+
+    assert invalid_path in str(info.value)
+    assert adapter.attempts == 1
+    assert ledger.calls == 1
+    assert ledger.routing_tokens == 120
+    assert ledger.structured_output_errors == 1
+
+
+def test_valid_structured_output_is_returned_without_an_error_count() -> None:
+    ledger = CostLedger()
+    expected = structured_completion({"label": "ok", "entries": [{"ordinal": 1}]})
+    client = BilledClient(ScriptedAdapter([expected]), ledger=ledger)
+
+    got = client.invoke(MESSAGES, output_spec=STRUCTURED_SPEC, phase="routing")
+
+    assert got is expected
+    assert ledger.structured_output_errors == 0
+
+
+def test_plain_keyerror_is_not_reclassified_as_a_structured_output_error() -> None:
+    """The historical field name in an unrelated exception is not evidence of origin."""
+    ledger = CostLedger()
+    client = BilledClient(
+        ScriptedAdapter([KeyError("decision")]),
+        ledger=ledger,
+        retry_policy=no_sleep_policy(),
+    )
+
+    with pytest.raises(KeyError, match="decision"):
+        client.invoke(MESSAGES, output_spec=STRUCTURED_SPEC, phase="routing")
+
+    assert ledger.structured_output_errors == 0
+
+
+def test_adapter_reported_structured_error_is_counted_once_without_retry() -> None:
+    ledger = CostLedger()
+    adapter = ScriptedAdapter([StructuredOutputError("response body was not valid JSON")])
+    client = BilledClient(adapter, ledger=ledger, retry_policy=no_sleep_policy())
+
+    with pytest.raises(StructuredOutputError):
+        client.invoke(MESSAGES, output_spec=STRUCTURED_SPEC, phase="routing")
+
+    assert adapter.attempts == 1
+    assert ledger.calls == 1
+    assert ledger.retried_calls == 0
+    assert ledger.structured_output_errors == 1
+
+
+def test_adapter_structured_error_with_usage_bills_the_returned_response() -> None:
+    ledger = CostLedger()
+    adapter = ScriptedAdapter(
+        [
+            StructuredOutputError(
+                "response body was not valid JSON",
+                usage=Usage(input_tokens=90, output_tokens=30),
+            )
+        ]
+    )
+    client = BilledClient(adapter, ledger=ledger, retry_policy=no_sleep_policy())
+
+    with pytest.raises(StructuredOutputError):
+        client.invoke(MESSAGES, output_spec=STRUCTURED_SPEC, phase="routing")
+
+    assert ledger.calls == 1
+    assert ledger.routing_tokens == 120
+    assert ledger.automatic_total == 120
+    assert ledger.structured_output_errors == 1
 
 
 # --------------------------------------------------------------------------

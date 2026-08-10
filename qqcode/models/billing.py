@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from qqcode.models.errors import BudgetExhaustedError, ProviderError
+from qqcode.models.errors import BudgetExhaustedError, ProviderError, StructuredOutputError
 from qqcode.models.protocol import (
     Budget,
     Completion,
@@ -28,6 +28,7 @@ from qqcode.models.protocol import (
     OutputSpec,
     Phase,
     ToolSpec,
+    ToolUseContent,
 )
 
 
@@ -52,6 +53,103 @@ class RetryPolicy:
 
 
 DEFAULT_RETRY = RetryPolicy()
+
+
+def _matches_json_type(value: Any, expected: str) -> bool:
+    """Return whether a Python value matches one JSON Schema primitive type."""
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "null":
+        return value is None
+    raise ValueError(f"Unsupported JSON Schema type in OutputSpec: {expected!r}")
+
+
+def _validate_schema(value: Any, schema: dict[str, Any], path: str = "$") -> None:
+    """Validate the JSON Schema subset used by QQCode's OutputSpec contracts.
+
+    The validator follows the supplied schema recursively. It contains no
+    knowledge of routing fields, patch fields, fixtures, or model providers.
+    Unsupported schema authoring is a programming error; response violations are
+    ``StructuredOutputError`` so callers can attribute them without text regexes.
+    """
+    expected = schema.get("type")
+    if expected is None:
+        expected_types: list[str] = []
+    elif isinstance(expected, str):
+        expected_types = [expected]
+    elif isinstance(expected, list) and all(isinstance(item, str) for item in expected):
+        expected_types = expected
+    else:
+        raise ValueError("OutputSpec 'type' must be a string or list of strings")
+    if expected_types and not any(_matches_json_type(value, item) for item in expected_types):
+        joined = " or ".join(str(item) for item in expected_types)
+        raise StructuredOutputError(f"Structured output contract failed at {path}: expected {joined}")
+
+    enum = schema.get("enum")
+    if enum is not None and value not in enum:
+        raise StructuredOutputError(f"Structured output contract failed at {path}: value not in enum")
+
+    if isinstance(value, dict):
+        required = schema.get("required", [])
+        properties = schema.get("properties", {})
+        if not isinstance(required, list) or not all(isinstance(item, str) for item in required):
+            raise ValueError("OutputSpec 'required' must be a list of strings")
+        if not isinstance(properties, dict):
+            raise ValueError("OutputSpec 'properties' must be an object")
+        for key in required:
+            if key not in value:
+                raise StructuredOutputError(
+                    f"Structured output contract failed at {path}.{key}: required property missing"
+                )
+        for key, child_schema in properties.items():
+            if key in value:
+                if not isinstance(child_schema, dict):
+                    raise ValueError(f"OutputSpec schema for {key!r} must be an object")
+                _validate_schema(value[key], child_schema, f"{path}.{key}")
+
+    if isinstance(value, list):
+        item_schema = schema.get("items")
+        if item_schema is not None:
+            if not isinstance(item_schema, dict):
+                raise ValueError("OutputSpec 'items' must be an object")
+            for index, item in enumerate(value):
+                _validate_schema(item, item_schema, f"{path}[{index}]")
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = schema.get("minimum")
+        maximum = schema.get("maximum")
+        if minimum is not None and value < minimum:
+            raise StructuredOutputError(
+                f"Structured output contract failed at {path}: below minimum"
+            )
+        if maximum is not None and value > maximum:
+            raise StructuredOutputError(
+                f"Structured output contract failed at {path}: above maximum"
+            )
+
+
+def _validate_structured_completion(completion: Completion, output_spec: OutputSpec) -> None:
+    matches = [
+        block
+        for block in completion.content
+        if isinstance(block, ToolUseContent) and block.name == output_spec.tool_name
+    ]
+    if len(matches) != 1:
+        raise StructuredOutputError(
+            "Structured output contract failed at $: "
+            f"expected one {output_spec.tool_name!r} payload, got {len(matches)}"
+        )
+    _validate_schema(matches[0].input, output_spec.schema)
 
 
 class BilledClient:
@@ -128,19 +226,31 @@ class BilledClient:
                     tier=tier,
                     **kwargs,
                 )
-                self._ledger.add(completion.usage, phase, retried=attempt > 0)
-                return completion
-
             except ProviderError as exc:
                 last_exc = exc
-                self._ledger.calls += 1
-                if attempt > 0:
-                    self._ledger.retried_calls += 1
+                if isinstance(exc, StructuredOutputError) and exc.usage is not None:
+                    self._ledger.add(exc.usage, phase, retried=attempt > 0)
+                else:
+                    self._ledger.calls += 1
+                    if attempt > 0:
+                        self._ledger.retried_calls += 1
+                if isinstance(exc, StructuredOutputError):
+                    self._ledger.structured_output_errors += 1
 
                 if not exc.retryable or attempt + 1 >= self._retry.max_attempts:
                     raise
 
                 self._retry.sleep(delays[attempt])
+                continue
+
+            self._ledger.add(completion.usage, phase, retried=attempt > 0)
+            if output_spec is not None:
+                try:
+                    _validate_structured_completion(completion, output_spec)
+                except StructuredOutputError:
+                    self._ledger.structured_output_errors += 1
+                    raise
+            return completion
 
         assert last_exc is not None  # Loop exited without success; last_exc was set.
         raise last_exc

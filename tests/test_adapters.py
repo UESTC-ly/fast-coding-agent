@@ -18,7 +18,7 @@ import pytest
 
 from qqcode.models import anthropic_adapter as anth
 from qqcode.models import openai_adapter as oai
-from qqcode.models.errors import ProviderError
+from qqcode.models.errors import ProviderError, StructuredOutputError
 from qqcode.models.protocol import (
     Budget,
     ModelTier,
@@ -362,10 +362,13 @@ def test_openai_empty_structured_body_raises_rather_than_returning_text() -> Non
 
 def test_openai_malformed_structured_body_raises() -> None:
     adapter = oai.OpenAIAdapter(FakeOpenAIClient(oai_response(content="{not json")))
-    with pytest.raises(ProviderError, match="valid JSON"):
+    with pytest.raises(StructuredOutputError, match="valid JSON") as info:
         adapter.invoke(
             [Msg(role=Role.USER, content=[TextContent(text="go")])], output_spec=PROBE_SPEC
         )
+
+    assert info.value.usage.input_tokens == 100
+    assert info.value.usage.output_tokens == 20
 
 
 # --------------------------------------------------------------------------

@@ -225,6 +225,29 @@ def test_finalise_trace_records_subagent_tokens(tmp_path: Path) -> None:
     assert got.tokens_total == 1_000
 
 
+def test_finalise_trace_records_structured_output_errors(tmp_path: Path) -> None:
+    from qqcode.orchestrator import RunResult, _finalise_trace
+
+    ledger = CostLedger()
+    ledger.structured_output_errors = 2
+    record = TraceRecord.from_task("recover from malformed structured output")
+    store = TraceStore(tmp_path / ".qqcode/trace.db")
+    result = RunResult(
+        success=True,
+        mode_used="fullagent",
+        finish_reason="explicit",
+        changed_files=frozenset(),
+        reasoning="done",
+        ledger=ledger,
+    )
+
+    _finalise_trace(record, result, ledger, 0.1, store)
+    got = store.all()[0]
+    store.close()
+
+    assert got.structured_output_errors == 2
+
+
 def test_trace_duration_excludes_candidate_observer_time(
     repo: Path, tmp_path: Path
 ) -> None:

@@ -338,6 +338,7 @@ def _finalise_trace(
     record.tokens_total = s.get("automatic_total", 0)
     record.model_calls = s.get("calls", 0)
     record.retried_calls = s.get("retried_calls", 0)
+    record.structured_output_errors = s.get("structured_output_errors", 0)
     store.write(record)
 
 

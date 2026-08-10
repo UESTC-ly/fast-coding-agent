@@ -7,6 +7,11 @@ only field the retry loop reads; `status_code` exists for logging and tests.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from qqcode.models.protocol import Usage
+
 # Status codes worth retrying: rate limits, overload, and transient 5xx.
 RETRYABLE_STATUS = frozenset({408, 409, 429, 500, 502, 503, 504, 529})
 
@@ -33,6 +38,20 @@ class ProviderError(Exception):
         super().__init__(message)
         self.status_code = status_code
         self.retryable = retryable if retryable is not None else status_code in RETRYABLE_STATUS
+
+
+class StructuredOutputError(ProviderError):
+    """A provider returned content that violates the requested ``OutputSpec``.
+
+    This is typed separately from transport failures and programming errors so
+    instrumentation can attribute it without matching provider text, task ids,
+    model names, or a particular schema field. ``usage`` is present when the
+    provider returned billable usage before local response parsing failed.
+    """
+
+    def __init__(self, message: str, *, usage: Usage | None = None) -> None:
+        super().__init__(message, retryable=False)
+        self.usage = usage
 
 
 class BudgetExhaustedError(Exception):

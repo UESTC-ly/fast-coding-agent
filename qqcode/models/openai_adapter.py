@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from qqcode.models.errors import ProviderError
+from qqcode.models.errors import ProviderError, StructuredOutputError
 from qqcode.models.protocol import (
     Budget,
     Completion,
@@ -165,11 +165,11 @@ def from_api_message(message: Any, *, output_spec: OutputSpec | None = None) -> 
 
     if output_spec is not None:
         if not content:
-            raise ProviderError("Structured output requested but response body was empty")
+            raise StructuredOutputError("Structured output requested but response body was empty")
         try:
             payload = json.loads(content)
         except json.JSONDecodeError as exc:
-            raise ProviderError(f"Structured output was not valid JSON: {exc}") from exc
+            raise StructuredOutputError(f"Structured output was not valid JSON: {exc}") from exc
         return [
             ToolUseContent(
                 id=f"so_{output_spec.tool_name}",
@@ -286,11 +286,17 @@ class OpenAIAdapter:
 
         choice = response.choices[0]
         finish = getattr(choice, "finish_reason", "stop") or "stop"
+        usage = to_usage(getattr(response, "usage", None))
+
+        try:
+            content = from_api_message(choice.message, output_spec=output_spec)
+        except StructuredOutputError as exc:
+            raise StructuredOutputError(str(exc), usage=usage) from exc
 
         return Completion(
-            content=from_api_message(choice.message, output_spec=output_spec),
+            content=content,
             stop_reason=FINISH_REASONS.get(finish, finish),
-            usage=to_usage(getattr(response, "usage", None)),
+            usage=usage,
             raw=response,
         )
 

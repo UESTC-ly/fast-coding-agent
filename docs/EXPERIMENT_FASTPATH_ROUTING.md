@@ -1,7 +1,7 @@
 # FastPath 路由与任务完成实验
 
 更新日期：2026-08-10
-状态：实验暂停；当前 API/模型侧异常尚未恢复，不继续发起在线测试。
+状态：在线实验暂停；本轮没有重新探测 API/模型可用性，也没有发起模型调用。
 
 ## 1. 实验要回答什么
 
@@ -49,8 +49,8 @@ FastPath 命中率不是产品目标，也不要求简单或中等任务全部�
 - [sol / skipif，16 条](../benchmarks/results/qqcode-automatic-20260810-065447/runs.json)
 - [terra / skipif，16 条](../benchmarks/results/qqcode-automatic-20260810-075724/runs.json)
 
-这些收据是冻结证据。收据生成后又发生了报告、分类和 duration 仪器修改，
-所以不能把这 36 条运行描述成“当前未提交工作树”的精确代码结果，也不能改写原始 JSON 来匹配后续裁定。
+这些收据是冻结证据。收据生成后又发生了报告、分类、duration 和结构化输出仪器修改，
+所以不能把这 36 条运行描述成当前源码的精确代码结果，也不能改写原始 JSON 来匹配后续裁定。
 
 两个环境前置检查分别确认 `skipif` 和 `saferepr` 的未修改基线都会失败：
 `qqcode-verify-20260810-063530`、`qqcode-verify-20260810-063602`。
@@ -96,6 +96,12 @@ Agent 没有获得可执行的路由结果，也没有进入 FastPath 或 FullAg
 
 二者回答不同问题，不能只保留较高的一个。
 
+当前仪器已经在共享 `BilledClient` 边界按任意调用方提供的 `OutputSpec` 校验结构化响应，
+并通过 `structured_output_errors` 单独计数；实现不匹配 `decision` 字段、任务 id、fixture、
+模型名或历史异常文本。若响应已带 usage、但 adapter 本地解析失败，真实 token 仍会进入
+ledger。L1 契约失效会使用既有路由 fallback；如果后续路径完成，运行仍按最终 acceptance
+留在完成率分母中，同时保留异常计数。这个未来行为不会回填或改写上面 5 条历史收据。
+
 ## 5. 历史配对成本实验（不同源码/批次，不与上表合并）
 
 历史 `skipif` 三模型配对实验中，两条路径的正确性相同：FastPath 与对应 FullAgent
@@ -130,9 +136,11 @@ Agent 没有获得可执行的路由结果，也没有进入 FastPath 或 FullAg
 - 当前正式样本只有 2 个 fixture、2 个模型，且包含重复运行；它不是任务总体的代表性抽样。
 - 旧 acceptance 门控曾使 21 条失败候选在 shadow 被丢弃前没有接受隐藏测试；旧候选已不存在，无法追测。
 - 新仪器已为未来 trace 增加 `tokens_subagent`，但历史 606,917 token 的阶段归因缺口无法可靠回填；旧迁移行只能默认为 0。
+- 新仪器已为未来结构化响应异常增加 typed error 和 trace/report 计数，但历史收据没有该字段，不能可靠回填。
 - 当前没有正式复杂任务批次。
-- 最后一次全套测试在用户叫停后被终止，没有结果；不能据此声称当前工作树全套通过。
-- 当前 API/模型侧异常未恢复前，不再扩样或运行可选的 `opus-5 + skipif --mode full --max-turns 50`。
+- 当前仪器工作树的完整离线测试实测为 774 passed / 2 xfailed；这只证明离线代码检查，不能证明 API/模型已经恢复。
+- API/模型可用性未重新确认且用户未授权恢复在线测试前，不扩样，也不运行可选的
+  `opus-5 + skipif --mode full --max-turns 50`。
 
 ## 8. 本文不作出的结论
 

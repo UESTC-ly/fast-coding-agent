@@ -71,9 +71,11 @@ def test_summary_shape() -> None:
         "cache_read",
         "calls",
         "retried_calls",
+        "structured_output_errors",
         "automatic_total",
         "by_phase",
     }
+    assert summary["structured_output_errors"] == 0
     assert set(summary["by_phase"]) == {"routing", "fastpath", "fullagent", "subagent"}
 
 

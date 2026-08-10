@@ -183,6 +183,9 @@ class CostLedger:
     # Calls that were retried after a transient provider failure. Their tokens
     # are already inside the totals; this counts how often it happened.
     retried_calls: int = 0
+    # Provider responses that violated a requested OutputSpec. These are
+    # recorded separately from transport retries and ordinary program errors.
+    structured_output_errors: int = 0
     # Track by phase
     routing_tokens: int = 0
     fastpath_tokens: int = 0
@@ -223,6 +226,7 @@ class CostLedger:
             "cache_read": self.cache_read,
             "calls": self.calls,
             "retried_calls": self.retried_calls,
+            "structured_output_errors": self.structured_output_errors,
             "automatic_total": self.automatic_total,
             "by_phase": {
                 "routing": self.routing_tokens,

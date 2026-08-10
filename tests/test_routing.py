@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from unittest.mock import Mock
 
+import pytest
+
 from qqcode.models.billing import BilledClient
 from qqcode.models.protocol import (
     Completion,
+    CostLedger,
     ModelTier,
     ToolUseContent,
     Usage,
@@ -190,6 +193,41 @@ def test_fallback_to_fastpath_when_l1_fails() -> None:
     assert result.decision == RoutingDecision.FASTPATH
     assert result.confidence == 0.5
     assert "L1 unavailable" in result.reasoning
+
+
+@pytest.mark.parametrize("missing", ["decision", "confidence", "files", "reasoning"])
+def test_l1_schema_violation_uses_the_existing_fallback_and_is_counted(
+    missing: str,
+) -> None:
+    """Any required-field violation is a model-response anomaly, not a router crash."""
+    payload = {
+        "decision": "fastpath",
+        "confidence": 0.9,
+        "files": ["foo.py"],
+        "reasoning": "Simple task",
+    }
+    del payload[missing]
+    adapter = Mock()
+    adapter.invoke.return_value = Completion(
+        content=[
+            ToolUseContent(
+                id="call_1",
+                name="classify_task",
+                input=payload,
+            )
+        ],
+        stop_reason="tool_use",
+        usage=Usage(input_tokens=100, output_tokens=50),
+        raw={},
+    )
+    ledger = CostLedger()
+    client = BilledClient(adapter, ledger=ledger)
+
+    result = route_task("ambiguous maintenance request", SkillIndex(), client=client)
+
+    assert result.decision == RoutingDecision.FASTPATH
+    assert result.layer == "fallback"
+    assert ledger.structured_output_errors == 1
 
 
 # ---------------------------------------------------------------------------

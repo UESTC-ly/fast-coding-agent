@@ -184,6 +184,45 @@ class TestTraceStore:
         assert got.model_calls == 0
         assert got.retried_calls == 0
 
+    def test_structured_output_errors_round_trip(self, tmp_path: Path) -> None:
+        store = TraceStore(tmp_path / ".qqcode/trace.db")
+        record = TraceRecord.from_task("record a malformed provider response")
+        record.structured_output_errors = 2
+
+        store.write(record)
+        got = store.all()[0]
+        store.close()
+
+        assert got.structured_output_errors == 2
+
+    def test_database_without_structured_output_errors_column_is_migrated(
+        self, tmp_path: Path
+    ) -> None:
+        import sqlite3 as _sqlite3
+
+        from qqcode.memory.trace import _CREATE_TABLE
+
+        db = tmp_path / ".qqcode/trace.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        legacy = _CREATE_TABLE.replace(
+            "    structured_output_errors INTEGER NOT NULL DEFAULT 0,\n", ""
+        )
+        assert "structured_output_errors" not in legacy
+
+        conn = _sqlite3.connect(db)
+        conn.execute(legacy)
+        conn.commit()
+        conn.close()
+
+        store = TraceStore(db)
+        record = TraceRecord.from_task("written after response-error migration")
+        record.structured_output_errors = 3
+        store.write(record)
+        got = store.all()[0]
+        store.close()
+
+        assert got.structured_output_errors == 3
+
     def test_subagent_tokens_round_trip(self, tmp_path: Path) -> None:
         store = TraceStore(tmp_path / ".qqcode/trace.db")
         record = TraceRecord.from_task("delegate repository mapping")

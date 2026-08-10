@@ -41,6 +41,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from qqcode.config import Config  # noqa: E402
 from qqcode.memory.trace import TraceStore  # noqa: E402
+from qqcode.models.errors import StructuredOutputError  # noqa: E402
 from qqcode.orchestrator import Mode, RunResult, run_task  # noqa: E402
 
 TASKS_PATH = Path(__file__).parent / "tasks" / "real_tasks_v2.json"
@@ -132,6 +133,7 @@ class RunRecord:
     # Provider call counts from CostLedger (0 when ledger not available).
     model_calls: int = 0
     retried_calls: int = 0
+    structured_output_errors: int = 0
     # Why FastPath escalated, straight from the trace DB ("" when it succeeded
     # or was never attempted).
     fastpath_reason: str = ""
@@ -211,6 +213,22 @@ _PROVIDER_FAULT_RE = re.compile(
 
 def _is_provider_fault(msg: str) -> bool:
     return bool(_PROVIDER_FAULT_RE.search(msg))
+
+
+def _classify_agent_exception(exc: Exception) -> str | None:
+    """Classify an agent exception by typed origin before considering text.
+
+    Structured-output attribution comes from the provider contract boundary,
+    never from a task id, model name, known field, or exception-message fragment.
+    """
+    if isinstance(exc, StructuredOutputError):
+        return "provider"
+    message = str(exc)
+    if _is_network_err(message):
+        return "network"
+    if _is_provider_fault(message):
+        return "provider"
+    return None
 
 
 # Positive evidence that pytest got far enough to execute and report on tests.
@@ -897,10 +915,7 @@ def _run_one(
     except Exception as exc:
         base.error = f"agent error: {exc}"
         base.mode_used = "error"
-        if _is_network_err(str(exc)):
-            base.incident_type = "network"
-        elif _is_provider_fault(str(exc)):
-            base.incident_type = "provider"
+        base.incident_type = _classify_agent_exception(exc)
         return base
 
     # Extract ledger metrics
@@ -921,6 +936,7 @@ def _run_one(
     base.tokens_subagent = by_phase.get("subagent", 0)
     base.model_calls = s.get("calls", 0)
     base.retried_calls = s.get("retried_calls", 0)
+    base.structured_output_errors = s.get("structured_output_errors", 0)
     base.duration_ms = duration_ms
 
     # FastPath tracking from trace DB (if available)
@@ -1188,6 +1204,14 @@ def _build_report(
             "by_type": incidents_by_type,
             "note": "Incident runs excluded from behavioral_rate and paired comparisons.",
         },
+        "structured_output": {
+            "errors": sum(r.structured_output_errors for r in records),
+            "affected_runs": sum(r.structured_output_errors > 0 for r in records),
+            "note": (
+                "Schema-derived provider response violations. A recovered run remains "
+                "in the task-completion denominator."
+            ),
+        },
         "all_runs": {
             "automatic": {
                 "attempted": len(auto_recs),
@@ -1233,6 +1257,7 @@ def _markdown(report: dict[str, Any]) -> str:
     p  = report["paired"]
     d = report.get("derivability", {})
     by_difficulty = report.get("routing_by_difficulty", {})
+    structured = report.get("structured_output", {})
 
     def _format_rate(value: float | None) -> str:
         return "n/a" if value is None else f"{value:.3f}"
@@ -1311,6 +1336,14 @@ def _markdown(report: dict[str, Any]) -> str:
                 f"{forced_full_result} |"
             )
         lines.append("")
+    if structured:
+        lines += [
+            "## Structured Output Health", "",
+            f"- Contract violations: {structured['errors']}",
+            f"- Affected runs: {structured['affected_runs']}",
+            f"- {structured['note']}",
+            "",
+        ]
     lines += [
         "## All Runs (every fixture, understates capability)", "",
         "| Metric | Automatic | /full |",

@@ -24,17 +24,16 @@ FastPath 是简单/中等任务上的机会型优化：在适用时减少模型�
 acceptance 失败，FullAgent 不会自动获得兜底机会。优化方向应围绕最终正确性和安全升级，
 而不是“尽可能多命中”。
 
-## 1. 当前停止条件
+## 1. 当前执行边界
 
-用户已明确要求停止测试：当前 API 有问题，事故裁定为模型/API 侧，不是 Agent 问题。
-在用户重新授权前：
+用户先前因 API/模型侧异常叫停在线实验；最新指令是先修复仪器，并明确要求不要针对
+现有任务做特殊优化。因此当前授权边界是：
 
-- 不运行 benchmark；
-- 不发起任何模型调用；
-- 不运行单测、全套测试或可选实验；
-- 只允许文档整理和只读核验。
+- 可以修改仪器，并运行不调用模型的单元测试、静态检查和完整离线测试；
+- 不运行 benchmark，不发起任何模型调用，也不运行可选在线实验；
+- 本轮没有重新探测 API/模型可用性，不能声称它已经恢复，也不能把旧事故外推为当前实时状态。
 
-最后一次全套测试已被叫停，没有结果。不要把中止的运行写成通过或失败。
+当前工作树的完整离线测试已经重新运行并通过，实测结果见 §4。
 
 ## 2. 当前实验结论
 
@@ -102,62 +101,84 @@ CLI 文件的定向覆盖率由旧记录的 0% 提升到 22%（237 statements，
 报告现在区分 `fastpath`、直接 `fullagent`、兜底 `fullagent` 和 routing error，
 并按简单/中等/复杂汇总。`full_only` 复杂任务明确标记 FastPath 不适用。
 
+### 3.6 结构化输出异常已在共享契约层统一记录
+
+所有带 `OutputSpec` 的调用现在都由 `BilledClient` 按调用方提供的 schema 递归校验。
+缺少必填字段、根/嵌套类型错误、枚举或数值范围错误会产生非重试型
+`StructuredOutputError`，并增加 `structured_output_errors`。该计数已贯通 ledger、trace、
+benchmark JSON 和 Markdown 报告。
+
+若 provider 已经返回响应和 usage、但 adapter 在本地解析结构化正文时失败（OpenAI 路径），
+typed error 会携带该 usage，ledger 仍记录真实 token；上游没有提供 usage 时只记录调用和异常，
+不会猜测 token。
+
+这不是对 `decision`、`skipif`、特定模型或现有 fixture 的特殊判断：生产代码只读取
+`OutputSpec`，回归测试还明确验证普通的 `KeyError("decision")` 不会因此被归类为 provider
+事故。L1 结构化响应失效时沿用路由器原有 fallback；FastPath 结构化响应失效时沿用原有
+FullAgent 升级路径。被成功恢复的运行仍按最终 acceptance 计入任务完成分母，同时在仪器中
+保留异常计数。
+
 ## 4. 已完成的验证与当前缺口
 
-以下是已经产生并读过输出的记录，不在本次文档整理中重跑：
+以下命令均在当前未提交仪器改动上使用 `.venv/bin/python`，并实际读取了输出：
 
 | 检查 | 最近记录 | 适用边界 |
 | --- | --- | --- |
-| 全套 pytest | 754 passed / 2 xfailed | 在最后两处 duration 回归修改之前完成；不是当前树的完整证明 |
-| `tests/test_benchmark_evaluator.py` | 22 passed | 在最终 duration 修改之后 |
-| `tests/test_orchestrator.py` | 31 passed | 在最终 duration 修改之后 |
-| `tests/test_cli.py` | 4 passed | CLI 定向测试 |
-| `tests/test_memory.py` | 38 passed | 最终 duration 修改之前；该修改不涉及 memory |
-| `tests/test_full_agent.py` | 32 passed | 生产 Agent 未修改 |
-| Ruff | `ruff check .` 通过 | 在最终 duration 修改之后 |
-| mypy | 48 source files 通过 | 在最终 duration 修改之后 |
-| CLI 定向覆盖 | 22% | 237 statements，184 missing |
+| 全套 pytest | 774 passed / 2 xfailed | 当前工作树的完整离线测试 |
+| `tests/test_billing.py` | 32 passed | schema 校验、计数、usage、非重试与反误判 |
+| `tests/test_routing.py` | 19 passed | 四个 L1 必填字段分别缺失时均走既有 fallback |
+| `tests/test_benchmark_evaluator.py` | 25 passed | typed incident 与报告输出 |
+| `tests/test_memory.py` | 40 passed | trace 往返与旧库迁移 |
+| `tests/test_orchestrator.py` | 32 passed | ledger 到 trace 的最终写入 |
+| `tests/test_adapters.py` | 45 passed | 两个 provider adapter 的既有契约 |
+| `tests/test_cost_ledger.py` | 7 passed | summary 新字段契约 |
+| Ruff | `ruff check .` 通过 | 当前工作树 |
+| mypy | 48 source files 通过 | `qqcode` 与 benchmark 脚本 |
 
 另有一次探索性的 `ruff format --check` 报告 9 个文件“would be reformatted”；
 它不是当前配置的质量门禁，也没有执行批量格式化。
 
-用户叫停后的最终全套 pytest 只运行约 5.6 秒即被终止，没有可报告结果。
-恢复工作后，只有在用户重新授权测试的前提下，才可补做当前工作树的全套验证。
+CLI 的 22% 定向覆盖率（237 statements，184 missing）是较早的实测记录，本轮没有重测
+coverage；完整 pytest 通过不等于 CLI 达到完整覆盖。本轮没有运行 benchmark 或模型调用，
+因此没有新增在线效果数据。
 
 ## 5. 当前工作树与改动边界
 
-本轮实现尚未提交、尚未推送。实现/测试改动集中在：
+当前 HEAD 是 `7da18f78620edecd4297fe162640077822d52cbc`，分支相对 upstream ahead 5。
+先前 acceptance、trace、CLI 测试、报告与文档整理已经存档在该 HEAD；本次结构化输出仪器
+修复尚未提交、尚未推送。当前 dirty 改动集中在：
 
 - `benchmarks/qqcode_benchmark.py`
-- `qqcode/orchestrator.py`
 - `qqcode/memory/trace.py`
-- `qqcode/memory/replay.py`
+- `qqcode/models/billing.py`
+- `qqcode/models/errors.py`
+- `qqcode/models/openai_adapter.py`
+- `qqcode/models/protocol.py`
+- `qqcode/orchestrator.py`
 - `tests/test_benchmark_evaluator.py`
-- `tests/test_orchestrator.py`
+- `tests/test_billing.py`
+- `tests/test_cost_ledger.py`
 - `tests/test_memory.py`
-- `tests/test_full_agent.py`
-- `tests/test_cli.py`
-
-本次文档整理：
-
-- 原位重写 `docs/EXPERIMENT_FASTPATH_ROUTING.md`；
-- 新增本文件；
-- 删除被当前证据取代的 `docs/MVP_REPORT.md`。
+- `tests/test_orchestrator.py`
+- `tests/test_routing.py`
+- 本文件与 `docs/EXPERIMENT_FASTPATH_ROUTING.md`
 
 不要触碰原仓库中处于 `M` 状态的 `README.md` 和未跟踪的 `timeline.md`。
 `benchmarks/tasks/real_tasks_v2.json` 是指向另一个项目的 symlink，禁止写入。
 
 ## 6. 未完成事项
 
-按优先级保留，但当前全部暂停：
+按优先级保留：
 
-1. 用户重新授权后，补跑当前工作树全套测试；在此之前不能宣称全套通过。
-2. API/模型恢复后，设计更广的简单、中等、复杂任务抽样；当前 2-fixture 样本不足以给出总体估计。
-3. 决定是否把“路由响应缺少 `decision`”编码成结构化 external incident。
-   在此之前保留原始 `mode_used=error` 收据，并在报告层明确裁定，不能改写历史 JSON。
-4. 评估 FastPath 假阳性的安全升级机制。当前 1/26 假阳性没有 FullAgent 兜底，
+1. API/模型可用性得到单独确认且用户授权在线测试后，设计更广的简单、中等、复杂任务抽样；
+   当前 2-fixture 样本不足以给出总体估计。
+2. 评估 FastPath 假阳性的安全升级机制。当前 1/26 假阳性没有 FullAgent 兜底，
    这是完成率风险；不要把任务改写成单纯提高命中率。
-5. 可选的 `opus-5 + skipif --mode full --max-turns 50` 尚未运行。
+3. 可选的 `opus-5 + skipif --mode full --max-turns 50` 尚未运行，在线实验暂停期间不要执行。
+
+“路由响应缺少 `decision`”的未来仪器链路已关闭：它由通用 schema 契约识别、计数并
+使用既有 fallback。历史 `mode_used=error` JSON 仍是冻结收据，只能在派生报告说明裁定，
+不能回写成新格式。
 
 不可恢复事项：旧门控下 21 条已丢弃 shadow 的 acceptance、历史 subagent token 阶段归因。
 
@@ -184,7 +205,7 @@ CLI 文件的定向覆盖率由旧记录的 0% 提升到 22%（237 statements，
 ## 9. 下一位接手者的最短检查表
 
 1. 先读本文件 §0，再读实验文档的指标口径和限制。
-2. 先确认用户是否已解除“停止测试”指令；未解除就只做只读工作。
+2. 区分离线验证与在线实验：当前允许前者，benchmark/模型调用仍暂停。
 3. 先检查 Git 状态和源码指纹，不把旧收据说成当前树结果。
 4. 报告完成率时同时给出三条成功路径；复杂任务的 FastPath 写“不适用”。
 5. 每个数字保留分母、事故数和来源；无法验证的内容标为计划或假设。

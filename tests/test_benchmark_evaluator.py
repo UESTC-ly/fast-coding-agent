@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 
 from qqcode.memory.trace import TraceRecord, TraceStore
+from qqcode.models.errors import StructuredOutputError
 from qqcode.models.protocol import CostLedger
 
 _BENCH = Path(__file__).resolve().parent.parent / "benchmarks" / "qqcode_benchmark.py"
@@ -39,6 +40,34 @@ def _load_benchmark_module() -> Any:
 
 
 bench = _load_benchmark_module()
+
+
+class TestAgentExceptionAttribution:
+    def test_typed_structured_output_error_is_a_provider_incident(self) -> None:
+        exc = StructuredOutputError("contract violation at $.arbitrary")
+
+        assert bench._classify_agent_exception(exc) == "provider"
+
+    def test_plain_keyerror_is_not_classified_by_historical_field_text(self) -> None:
+        assert bench._classify_agent_exception(KeyError("decision")) is None
+
+    def test_report_surfaces_recovered_contract_violations(self) -> None:
+        record = _record()
+        record.structured_output_errors = 2
+
+        report = bench._build_report([record], {})
+
+        assert report["structured_output"] == {
+            "errors": 2,
+            "affected_runs": 1,
+            "note": (
+                "Schema-derived provider response violations. A recovered run remains "
+                "in the task-completion denominator."
+            ),
+        }
+        markdown = bench._markdown(report)
+        assert "Contract violations: 2" in markdown
+        assert "Affected runs: 1" in markdown
 
 
 DIFF_AGAINST_TEST_FILE = """\
