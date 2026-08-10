@@ -58,7 +58,7 @@ class TestBenchmarkEntryPointReceipts:
         suite = tmp_path / "suite.json"
         suite.write_text('{"task_files": ["base.json", "extra.json"]}')
 
-        tasks, inputs = bench._load_task_bundle(suite)
+        tasks, inputs, _lifecycles = bench._load_task_bundle(suite)
 
         assert [task["id"] for task in tasks] == ["base", "extra"]
         assert inputs == [
@@ -83,7 +83,7 @@ class TestBenchmarkEntryPointReceipts:
             '"runtime_packages": ["pytest==7.2.0", "click==8.1.3"]}}}'
         )
 
-        tasks, _inputs = bench._load_task_bundle(suite)
+        tasks, _inputs, _lifecycles = bench._load_task_bundle(suite)
 
         assert tasks[0]["category"] == "simple"
         assert tasks[0]["fixture"] == {
@@ -176,7 +176,7 @@ class TestBenchmarkEntryPointReceipts:
             )
         )
 
-        tasks, inputs = bench._load_task_bundle(suite)
+        tasks, inputs, _lifecycles = bench._load_task_bundle(suite)
 
         assert [task["id"] for task in tasks] == ["base-repaired-v1"]
         task = tasks[0]
@@ -321,6 +321,16 @@ class TestBenchmarkEntryPointReceipts:
             bench._parse_args(["--execute"])
         with pytest.raises(SystemExit):
             bench._parse_args(["--execute", "--provider", "openai"])
+        with pytest.raises(SystemExit):
+            bench._parse_args(
+                [
+                    "--execute",
+                    "--provider",
+                    "openai",
+                    "--model",
+                    "model-x",
+                ]
+            )
 
         args = bench._parse_args(
             [
@@ -329,11 +339,14 @@ class TestBenchmarkEntryPointReceipts:
                 "openai",
                 "--model",
                 "model-x",
+                "--effort",
+                "high",
             ]
         )
 
         assert args.provider == "openai"
         assert args.model == "model-x"
+        assert args.effort == "high"
 
     def test_preflight_writes_complete_plan_runs_and_audit(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -454,6 +467,8 @@ class TestBenchmarkEntryPointReceipts:
                 "openai",
                 "--model",
                 "model-x",
+                "--effort",
+                "medium",
                 "--tasks-file",
                 str(tasks_file),
             ]
@@ -1434,6 +1449,15 @@ class TestDerivabilityAudit:
         assert task_ids, "no tasks loaded"
         assert task_ids <= set(audit), f"unaudited tasks: {sorted(task_ids - set(audit))}"
 
+    def test_current_local_suite_includes_expanded_tasks(self) -> None:
+        tasks = {task["id"]: task for task in bench.load_tasks()}
+
+        assert len(tasks) == 20
+        assert tasks["django-formset-nonform-css-class"]["category"] == "medium"
+        assert tasks["pytest-unroll-all-assertion"]["category"] == "full_only"
+        assert tasks["django-validationerror-equality-hash"]["category"] == "full_only"
+        assert tasks["pylint-punctuation-note-tag"]["category"] == "simple"
+
     def test_verdicts_are_from_the_known_set(self) -> None:
         audit = bench.load_derivability()
         unknown = {v for v in audit.values() if v not in bench.DERIVABILITY_VERDICTS}
@@ -1478,3 +1502,234 @@ class TestDerivabilityAudit:
         assert rec.task_id in excluded
         assert report["derivability"]["measurable_tasks"] == 0
         assert "note" in report["derivability"]
+
+
+class TestSuiteLifecycleGuard:
+    """The execute fail-closed guard in `main`.
+
+    A refusal must be distinguishable from an unrelated downstream failure, so
+    every case asserts on the refusal text and on whether a batch directory was
+    created — a refusal must leave no receipt behind and spend no model call.
+    """
+
+    _EXECUTE_ARGS = (
+        "--execute",
+        "--provider",
+        "openai",
+        "--model",
+        "model-x",
+        "--effort",
+        "medium",
+    )
+
+    @staticmethod
+    def _results_before(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+        """Redirect batch output so a refusal can be proven to create nothing."""
+        results = tmp_path / "results"
+        monkeypatch.setattr(bench, "RESULTS_ROOT", results)
+        return results
+
+    def test_retired_suite_refuses_execute(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        results = self._results_before(monkeypatch, tmp_path)
+        manifest = tmp_path / "retired.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "lifecycle": {
+                        "status": "retired",
+                        "reason": "Cohort retired for measurement coupling",
+                        "effective_date": "2026-08-10",
+                        "references": ["docs/HANDOFF.md"],
+                    },
+                    "tasks": [{"id": "task1", "category": "simple"}],
+                }
+            )
+        )
+
+        exit_code = bench.main(
+            [*self._EXECUTE_ARGS, "--tasks-file", str(manifest)]
+        )
+        out = capsys.readouterr().out
+
+        assert exit_code == 1
+        assert "Refusing --execute" in out
+        assert "status: retired" in out
+        assert "Cohort retired for measurement coupling" in out
+        assert "no model call was made" in out
+        # Fail closed *before* any batch exists, so there is nothing to mistake
+        # for a real result directory.
+        assert not results.exists()
+
+    def test_retired_suite_refuses_verify_fixtures(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        results = self._results_before(monkeypatch, tmp_path)
+        manifest = tmp_path / "retired.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "lifecycle": {
+                        "status": "retired",
+                        "reason": "Cohort retired",
+                    },
+                    "tasks": [{"id": "task1", "category": "simple"}],
+                }
+            )
+        )
+
+        exit_code = bench.main(["--verify-fixtures", "--tasks-file", str(manifest)])
+        out = capsys.readouterr().out
+
+        assert exit_code == 1
+        assert "Refusing --verify-fixtures" in out
+        assert not results.exists()
+
+    def test_retired_child_manifest_blocks_composed_suite(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A retired manifest cannot be re-authorised by wrapping it."""
+        results = self._results_before(monkeypatch, tmp_path)
+        child = tmp_path / "child.json"
+        child.write_text(
+            json.dumps(
+                {
+                    "lifecycle": {
+                        "status": "retired",
+                        "reason": "Child cohort retired",
+                    },
+                    "tasks": [{"id": "child-task", "category": "simple"}],
+                }
+            )
+        )
+        parent = tmp_path / "parent.json"
+        parent.write_text(
+            json.dumps(
+                {"lifecycle": {"status": "active"}, "task_files": ["child.json"]}
+            )
+        )
+
+        exit_code = bench.main([*self._EXECUTE_ARGS, "--tasks-file", str(parent)])
+        out = capsys.readouterr().out
+
+        assert exit_code == 1
+        assert "Refusing --execute" in out
+        assert str(child) in out
+        assert "Child cohort retired" in out
+        assert not results.exists()
+
+    @pytest.mark.parametrize(
+        "lifecycle_block",
+        [
+            pytest.param('"lifecycle": {"status": "active"}, ', id="explicit-active"),
+            pytest.param("", id="absent-defaults-active"),
+        ],
+    )
+    def test_authorised_suite_passes_the_guard(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        lifecycle_block: str,
+    ) -> None:
+        """An authorised suite is not refused, and does reach batch creation.
+
+        This is the guard's negative control: without it, a guard that refused
+        everything would pass every refusal test above.
+        """
+        results = self._results_before(monkeypatch, tmp_path)
+        manifest = tmp_path / "suite.json"
+        manifest.write_text(
+            f'{{{lifecycle_block}"tasks": [{{"id": "task1", "category": "simple"}}]}}'
+        )
+
+        # Stop deterministically at fixture fetching: the guard has already been
+        # passed by then, and no model call is reachable from here.
+        def _refuse_fetch(task: dict[str, Any], cache: Any = None) -> None:
+            raise RuntimeError("fixture fetch stopped by test")
+
+        monkeypatch.setattr(bench, "_fetch_fixture", _refuse_fetch)
+
+        exit_code = bench.main(
+            [*self._EXECUTE_ARGS, "--tasks-file", str(manifest)]
+        )
+        out = capsys.readouterr().out
+
+        assert exit_code == 1
+        assert "Refusing" not in out
+        assert "fixture fetch stopped by test" in out
+        # The batch directory proves execution proceeded past the guard.
+        assert results.exists()
+
+    def test_retirement_is_declared_by_status_not_by_suite_identity(
+        self, tmp_path: Path
+    ) -> None:
+        """The policy must be generic: the same id is runnable when active.
+
+        If the guard keyed on a suite id, task id, or file name instead of the
+        declared status, this pair could not both hold.
+        """
+        from benchmarks import suite_lifecycle
+
+        shared_id = "qqcode-real-coding-v4"
+        retired = tmp_path / "retired.json"
+        retired.write_text(
+            json.dumps(
+                {
+                    "suite_id": shared_id,
+                    "lifecycle": {"status": "retired", "reason": "retired"},
+                    "tasks": [],
+                }
+            )
+        )
+        active = tmp_path / "active.json"
+        active.write_text(
+            json.dumps(
+                {
+                    "suite_id": shared_id,
+                    "lifecycle": {"status": "active"},
+                    "tasks": [],
+                }
+            )
+        )
+
+        _t1, _i1, retired_lifecycles = bench._load_task_bundle(retired)
+        _t2, _i2, active_lifecycles = bench._load_task_bundle(active)
+
+        operation = suite_lifecycle.OPERATION_EXECUTE
+        assert suite_lifecycle.refusals(retired_lifecycles, operation)
+        assert not suite_lifecycle.refusals(active_lifecycles, operation)
+
+
+class TestRetiredDefaultSuite:
+    def test_shipped_default_suite_refuses_live_execution(self) -> None:
+        """The default `--tasks-file` must not be runnable while retired.
+
+        The old default entry point stayed in the code after the cohort was
+        retired, so passing the old arguments has to fail closed rather than
+        start a batch.
+        """
+        from benchmarks import suite_lifecycle
+
+        _tasks, _inputs, lifecycles = bench._load_task_bundle(bench.TASKS_PATH)
+
+        for operation in sorted(suite_lifecycle.LIVE_OPERATIONS):
+            assert suite_lifecycle.refusals(lifecycles, operation), (
+                f"default suite still authorises {operation}"
+            )
+
+    def test_retired_default_suite_is_still_readable_offline(self) -> None:
+        """Retirement must not destroy offline provenance."""
+        tasks = bench.load_tasks()
+
+        assert len(tasks) == 20

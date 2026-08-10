@@ -1,6 +1,16 @@
 {
   "schema_version": 1,
   "suite_id": "qqcode-real-coding-v4",
+  "lifecycle": {
+    "status": "retired",
+    "effective_date": "2026-08-10",
+    "reason": "Experiment objective and task construction were too tightly coupled: prompt, upstream patch, runtime, hidden acceptance, difficulty labels, and real large-repo environment all varied together, making routing-strategy effect hard to separate from fixture and contract quality. Continuing to modify tasks after observing failures would introduce selection bias.",
+    "references": [
+      "docs/HANDOFF.md",
+      "docs/TASKSET_REPORT.md",
+      "docs/FASTPATH_EFFECTIVENESS_TEST_PLAN.md"
+    ]
+  },
   "difficulty_rubric": {
     "simple": "A bounded local behavior change with one primary invariant.",
     "medium": "Several behavior branches or one subsystem-level semantic change.",

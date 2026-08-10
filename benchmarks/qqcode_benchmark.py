@@ -40,6 +40,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+from benchmarks import suite_lifecycle  # noqa: E402
 from benchmarks.qqcode_benchmark_audit import (  # noqa: E402
     audit_receipts,
     build_plan,
@@ -48,6 +49,7 @@ from benchmarks.qqcode_benchmark_audit import (  # noqa: E402
     file_receipt,
     write_json_atomic,
 )
+from benchmarks.suite_lifecycle import SuiteLifecycle  # noqa: E402
 from qqcode.config import Config  # noqa: E402
 from qqcode.memory.trace import TraceStore  # noqa: E402
 from qqcode.models.errors import StructuredOutputError  # noqa: E402
@@ -132,10 +134,18 @@ def _resolve_local_test_patches(
             inputs.append(patch_path)
 
 
-def _load_task_bundle(path: Path) -> tuple[list[dict[str, Any]], list[Path]]:
-    """Load a task manifest or a declarative suite of task manifests."""
+def _load_task_bundle(
+    path: Path,
+) -> tuple[list[dict[str, Any]], list[Path], list[SuiteLifecycle]]:
+    """Load a task manifest or a declarative suite of task manifests.
+
+    Returns (tasks, inputs, lifecycles). Every manifest's lifecycle is parsed
+    so a retired child cannot be laundered by wrapping it in a fresh suite.
+    """
     manifest = path.absolute()
     data = json.loads(manifest.read_text())
+    lifecycles = [suite_lifecycle.parse_lifecycle(manifest, data)]
+
     if "tasks" in data:
         direct_tasks = list(data["tasks"])
         direct_inputs = [manifest]
@@ -143,7 +153,7 @@ def _load_task_bundle(path: Path) -> tuple[list[dict[str, Any]], list[Path]]:
         _resolve_local_test_patches(
             direct_tasks, origins=direct_origins, inputs=direct_inputs
         )
-        return direct_tasks, direct_inputs
+        return direct_tasks, direct_inputs, lifecycles
 
     includes = data.get("task_files")
     if not isinstance(includes, list) or not includes:
@@ -161,6 +171,7 @@ def _load_task_bundle(path: Path) -> tuple[list[dict[str, Any]], list[Path]]:
         tasks.extend(child_tasks)
         origins.update({task["id"]: child for task in child_tasks})
         inputs.append(child)
+        lifecycles.append(suite_lifecycle.parse_lifecycle(child, child_data))
 
     ids = [task["id"] for task in tasks]
     duplicates = sorted(task_id for task_id in set(ids) if ids.count(task_id) > 1)
@@ -251,12 +262,12 @@ def _load_task_bundle(path: Path) -> tuple[list[dict[str, Any]], list[Path]]:
         replaced_sources.add(source_id)
 
     _resolve_local_test_patches(tasks, origins=origins, inputs=inputs)
-    return tasks, inputs
+    return tasks, inputs, lifecycles
 
 
 def load_tasks(path: Path | None = None) -> list[dict[str, Any]]:
     """Task definitions from the local composed suite by default."""
-    tasks, _inputs = _load_task_bundle(path or TASKS_PATH)
+    tasks, _inputs, _lifecycles = _load_task_bundle(path or TASKS_PATH)
     return tasks
 
 
@@ -1894,6 +1905,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.execute and (not args.provider or not args.model):
         parser.error("--execute requires explicit --provider and --model")
+    if args.execute and args.provider == "openai" and not args.effort:
+        parser.error("--execute with --provider openai requires explicit --effort")
     return args
 
 
@@ -1904,7 +1917,20 @@ def main(argv: list[str] | None = None) -> int:
         print("Specify --verify-fixtures or --execute (use --help for details).")
         return 0
 
-    tasks, task_inputs = _load_task_bundle(Path(args.tasks_file))
+    tasks, task_inputs, lifecycles = _load_task_bundle(Path(args.tasks_file))
+
+    # Fail closed before creating any directory or fetching fixtures, so a
+    # retired cohort cannot be run by passing the old default arguments.
+    operation = (
+        suite_lifecycle.OPERATION_EXECUTE
+        if args.execute
+        else suite_lifecycle.OPERATION_VERIFY_FIXTURES
+    )
+    refusing = suite_lifecycle.refusals(lifecycles, operation)
+    if refusing:
+        print(suite_lifecycle.format_refusal(operation, refusing))
+        return 1
+
     known_task_ids = {task["id"] for task in tasks}
     unknown_exclusions = sorted(set(args.exclude_task) - known_task_ids)
     if unknown_exclusions:
