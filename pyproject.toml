@@ -47,6 +47,9 @@ strict = true
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
+exclude = [
+    "benchmarks/results/",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
