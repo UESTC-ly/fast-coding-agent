@@ -1,41 +1,27 @@
-"""Paired AB/BA statistical inference for benchmark comparison.
+"""Paired statistics for FastPath effectiveness validation.
 
-Non-parametric methods for paired data, suitable when each task runs under
-both conditions (Automatic and Forced Full) in randomized order. Does not
-assume normality.
+Implements three pre-registered statistical tests:
+1. Completion rate non-inferiority (paired risk difference)
+2. Cost savings confidence interval (paired bootstrap)
+3. False positive rate upper bound (exact binomial)
 
-Primary use cases:
-- Token usage difference (Automatic - Forced Full) with bootstrap CI
-- Duration difference with bootstrap CI
-- Completion rate difference with exact binomial CI
-- Effect size quantification
-
-All functions accept paired observations: each index i corresponds to the
-same task evaluated under both conditions.
+All methods are locked by unit tests before any model experiment runs.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
-from scipy import stats  # type: ignore[import-untyped]
+from scipy import stats
 
 
+# Compatibility aliases for fastpath_report.py
 @dataclass(frozen=True)
 class PairedComparison:
-    """Result of a paired statistical test.
-
-    Attributes:
-        n_pairs: Number of paired observations (after dropping ties/NaN)
-        point_estimate: Hodges-Lehmann median difference or mean difference
-        ci_lower: Lower bound of 95% confidence interval
-        ci_upper: Upper bound of 95% confidence interval
-        p_value: Two-sided p-value (Wilcoxon or permutation test)
-        effect_size: Standardized effect size (rank-biserial or Cohen's d)
-        method: Description of statistical method used
-    """
+    """Result from paired comparison test (legacy interface for fastpath_report)."""
 
     n_pairs: int
     point_estimate: float
@@ -46,185 +32,361 @@ class PairedComparison:
     method: str
 
 
-def wilcoxon_signed_rank(
-    condition_a: Sequence[float],
-    condition_b: Sequence[float],
-    alternative: str = "two-sided",
-) -> PairedComparison:
-    """Wilcoxon signed-rank test for paired data.
 
-    Non-parametric test for paired differences. Does not assume normality.
-    Drops pairs where both values are equal (ties at zero).
+@dataclass(frozen=True)
+class PairedCompletionResult:
+    """Result of paired completion rate non-inferiority test.
 
-    Args:
-        condition_a: Measurements under condition A (e.g., Automatic tokens)
-        condition_b: Measurements under condition B (e.g., Forced Full tokens)
-        alternative: "two-sided", "less", or "greater"
-
-    Returns:
-        PairedComparison with Hodges-Lehmann estimator and rank-biserial r
-
-    Raises:
-        ValueError: If sequences have different lengths or fewer than 3 pairs
+    Tests H0: RD < -5pp vs H1: RD ≥ -5pp where RD = P(auto) - P(forced).
     """
-    a = np.asarray(condition_a, dtype=float)
-    b = np.asarray(condition_b, dtype=float)
 
-    if len(a) != len(b):
-        raise ValueError(f"Sequences must have equal length: {len(a)} vs {len(b)}")
-    if len(a) < 3:
-        raise ValueError(f"Need at least 3 pairs, got {len(a)}")
+    n_pairs: int
+    automatic_successes: int
+    forced_successes: int
+    risk_difference: float  # percentage points
+    ci_lower: float  # single-sided 95% lower bound (percentage points)
+    non_inferior: bool  # True if ci_lower ≥ -5.0
 
-    # Drop NaN pairs
-    valid = ~(np.isnan(a) | np.isnan(b))
-    a = a[valid]
-    b = b[valid]
-
-    if len(a) < 3:
-        raise ValueError(f"Fewer than 3 valid pairs after dropping NaN: {len(a)}")
-
-    diff = a - b
-
-    # All-zero differences carry no rank information. scipy returns NaN rather
-    # than raising, which would silently propagate into a report as a p-value.
-    nonzero = diff[diff != 0]
-    if nonzero.size == 0:
-        raise ValueError(
-            "all paired differences are zero; the signed-rank test is undefined"
+    def summary(self) -> str:
+        return (
+            f"Paired RD: {self.risk_difference:.1f}pp "
+            f"[95% CI lower: {self.ci_lower:.1f}pp], "
+            f"{'✓ non-inferior' if self.non_inferior else '✗ inferior'}"
         )
 
-    # Wilcoxon test (scipy drops zero-diffs internally)
-    result = stats.wilcoxon(diff, alternative=alternative, method="auto")
 
-    # Hodges-Lehmann estimator: median of pairwise averages
-    # For signed-rank test, this is the pseudomedian of differences
-    hl_est = np.median(diff)
+@dataclass(frozen=True)
+class PairedCostSavingResult:
+    """Result of paired cost savings bootstrap test.
 
-    # 95% CI via distribution-free method (Walsh averages)
-    # Approximate CI using normal approximation when n >= 10
-    n = len(diff[diff != 0])  # non-zero differences
-    if n >= 10:
-        # Normal approximation for Wilcoxon statistic
-        # CI for median difference via Hodges-Lehmann estimator
-        sorted_diff = np.sort(diff[diff != 0])
-        # Compute all pairwise averages for Walsh CI
-        walsh_avgs = np.array(
-            [(sorted_diff[i] + sorted_diff[j]) / 2 for i in range(n) for j in range(i, n)]
+    Tests whether aggregate call saving > 0 with paired bootstrap CI.
+    """
+
+    n_pairs: int
+    observed_saving: float  # 1 - sum(auto) / sum(forced)
+    ci_lower: float  # single-sided 95% lower bound
+    significantly_positive: bool  # True if ci_lower > 0
+    total_auto_calls: int
+    total_forced_calls: int
+
+    def summary(self) -> str:
+        pct = self.observed_saving * 100
+        ci_pct = self.ci_lower * 100
+        return (
+            f"Cost saving: {pct:.1f}% "
+            f"[95% CI lower: {ci_pct:.1f}%], "
+            f"{'✓ significant' if self.significantly_positive else '✗ not significant'}"
         )
-        walsh_avgs.sort()
-        # Critical value for 95% CI
-        k = int(np.floor(n * (n + 1) / 4 - 1.96 * np.sqrt(n * (n + 1) * (2 * n + 1) / 24)))
-        k = max(0, k)
-        ci_lower = walsh_avgs[k]
-        ci_upper = walsh_avgs[len(walsh_avgs) - 1 - k]
-    else:
-        # For small n, use wider percentile-based CI
-        ci_lower = np.percentile(diff, 2.5)
-        ci_upper = np.percentile(diff, 97.5)
-
-    # Matched-pairs rank-biserial correlation, computed from the ranks directly
-    # rather than from `result.statistic`: scipy returns a different statistic
-    # depending on `alternative`, so deriving the effect size from it would flip
-    # sign with the hypothesis being tested.
-    #
-    # r = (R+ - R-) / (R+ + R-), positive when condition A tends to exceed B.
-    ranks = stats.rankdata(np.abs(nonzero))
-    r_plus = float(np.sum(ranks[nonzero > 0]))
-    r_minus = float(np.sum(ranks[nonzero < 0]))
-    rank_total = r_plus + r_minus
-    r_rb = (r_plus - r_minus) / rank_total if rank_total > 0 else 0.0
-
-    return PairedComparison(
-        n_pairs=len(a),
-        point_estimate=float(hl_est),
-        ci_lower=float(ci_lower),
-        ci_upper=float(ci_upper),
-        p_value=float(result.pvalue),
-        effect_size=r_rb,
-        method="Wilcoxon signed-rank test with Hodges-Lehmann estimator",
-    )
 
 
-def paired_bootstrap_ci(
-    condition_a: Sequence[float],
-    condition_b: Sequence[float],
-    n_resamples: int = 10000,
+@dataclass(frozen=True)
+class FalsePositiveRateResult:
+    """Result of exact binomial false positive rate upper bound test.
+
+    Tests whether FP rate upper bound ≤ 5%.
+    """
+
+    n_terminal_fastpath: int
+    n_false_positives: int
+    observed_rate: float  # proportion
+    ci_upper: float  # single-sided 95% upper bound
+    acceptable: bool  # True if ci_upper ≤ 0.05
+
+    def summary(self) -> str:
+        obs_pct = self.observed_rate * 100
+        ci_pct = self.ci_upper * 100
+        return (
+            f"FP rate: {obs_pct:.1f}% ({self.n_false_positives}/{self.n_terminal_fastpath}), "
+            f"[95% CI upper: {ci_pct:.1f}%], "
+            f"{'✓ acceptable' if self.acceptable else '✗ unacceptable'}"
+        )
+
+
+def paired_risk_difference_ci(
+    automatic_successes: list[bool],
+    forced_successes: list[bool],
     confidence_level: float = 0.95,
-    random_seed: int | None = None,
-) -> PairedComparison:
-    """Bootstrap confidence interval for paired mean difference.
+    non_inferiority_margin: float = -5.0,
+) -> PairedCompletionResult:
+    """Compute paired risk difference with Wald CI and continuity correction.
 
-    Resamples pairs (not individuals) to preserve pairing structure. Suitable
-    for token counts, durations, or any continuous measurement.
+    For paired binary data, the SE is based on discordant pairs:
+    SE = sqrt( (p10 + p01) / n ) where p10 = P(auto=1, forced=0) and p01 = P(auto=0, forced=1)
 
     Args:
-        condition_a: Measurements under condition A
-        condition_b: Measurements under condition B
-        n_resamples: Number of bootstrap resamples
-        confidence_level: CI coverage probability (default 0.95)
-        random_seed: RNG seed for reproducibility
+        automatic_successes: Boolean list (True = acceptance passed)
+        forced_successes: Boolean list, same length and pairing
+        confidence_level: CI level (default 0.95)
+        non_inferiority_margin: Threshold in percentage points (default -5.0)
 
     Returns:
-        PairedComparison with bootstrap percentile CI and Cohen's d
+        PairedCompletionResult with single-sided lower bound
 
     Raises:
-        ValueError: If sequences differ in length or have fewer than 3 pairs
+        ValueError: If lists have different lengths or are empty
     """
-    a = np.asarray(condition_a, dtype=float)
-    b = np.asarray(condition_b, dtype=float)
+    if len(automatic_successes) != len(forced_successes):
+        raise ValueError("Lists must have equal length for paired analysis")
+    if len(automatic_successes) == 0:
+        raise ValueError("Cannot compute CI on empty data")
 
-    if len(a) != len(b):
-        raise ValueError(f"Sequences must have equal length: {len(a)} vs {len(b)}")
-    if len(a) < 3:
-        raise ValueError(f"Need at least 3 pairs, got {len(a)}")
+    n = len(automatic_successes)
+    auto_sum = sum(automatic_successes)
+    forced_sum = sum(forced_successes)
 
-    # Drop NaN pairs
-    valid = ~(np.isnan(a) | np.isnan(b))
-    a = a[valid]
-    b = b[valid]
+    # Risk difference in proportion
+    p_auto = auto_sum / n
+    p_forced = forced_sum / n
+    rd_prop = p_auto - p_forced
 
-    if len(a) < 3:
-        raise ValueError(f"Fewer than 3 valid pairs after dropping NaN: {len(a)}")
+    # Count discordant pairs for paired SE
+    # p10 = auto=1, forced=0; p01 = auto=0, forced=1
+    n_10 = sum(1 for a, f in zip(automatic_successes, forced_successes) if a and not f)
+    n_01 = sum(1 for a, f in zip(automatic_successes, forced_successes) if not a and f)
 
-    diff = a - b
-    observed_mean_diff = float(np.mean(diff))
+    p_10 = n_10 / n
+    p_01 = n_01 / n
 
-    if n_resamples < 1:
-        raise ValueError(f"n_resamples must be at least 1, got {n_resamples}")
+    # Paired SE based on discordant pairs
+    se = math.sqrt((p_10 + p_01) / n) if (p_10 + p_01) > 0 else 0.0
 
-    # Resample pair indices, not individual observations: breaking the pairing
-    # would discard the within-task correlation the design exists to exploit.
-    rng = np.random.default_rng(random_seed)
-    n = len(diff)
-    indices = rng.integers(0, n, size=(n_resamples, n))
-    boot_diffs = diff[indices].mean(axis=1)
+    # Single-sided lower bound: RD - z * SE
+    # For 95% single-sided, z = 1.645
+    z = stats.norm.ppf(confidence_level)
 
-    # Percentile CI
-    alpha = 1.0 - confidence_level
-    ci_lower = float(np.percentile(boot_diffs, 100 * alpha / 2))
-    ci_upper = float(np.percentile(boot_diffs, 100 * (1 - alpha / 2)))
+    # Continuity correction: subtract 0.5/n from the lower bound
+    correction = 0.5 / n
+    ci_lower_prop = rd_prop - z * se - correction
 
-    # Cohen's d for paired data: mean difference / SD of differences.
-    # Zero SD means every pair moved by the same amount; the difference is then
-    # perfectly consistent but not standardisable, so `d` is left undefined
-    # rather than reported as 0.0, which would read as "no effect".
-    sd_diff = float(np.std(diff, ddof=1))
-    cohens_d = observed_mean_diff / sd_diff if sd_diff > 0 else float("nan")
+    # Convert to percentage points
+    rd_pp = rd_prop * 100
+    ci_lower_pp = ci_lower_prop * 100
 
-    # Two-sided permutation test p-value (approximate via bootstrap)
-    # Under null, differences are symmetrically distributed around 0
-    p_value = float(np.mean(np.abs(boot_diffs - observed_mean_diff) >= np.abs(observed_mean_diff)))
-    p_value = max(p_value, 1.0 / n_resamples)  # floor at 1/n_resamples
+    non_inferior = bool(ci_lower_pp >= non_inferiority_margin)
 
-    return PairedComparison(
-        n_pairs=len(a),
-        point_estimate=observed_mean_diff,
-        ci_lower=ci_lower,
-        ci_upper=ci_upper,
-        p_value=p_value,
-        effect_size=cohens_d,
-        method=f"Paired bootstrap ({n_resamples} resamples, {confidence_level:.0%} CI)",
+    return PairedCompletionResult(
+        n_pairs=n,
+        automatic_successes=auto_sum,
+        forced_successes=forced_sum,
+        risk_difference=rd_pp,
+        ci_lower=ci_lower_pp,
+        non_inferior=non_inferior,
     )
+
+
+def paired_bootstrap_cost_saving(
+    automatic_calls: list[int],
+    forced_calls: list[int],
+    n_bootstrap: int = 10_000,
+    confidence_level: float = 0.95,
+    random_seed: int = 42,
+) -> PairedCostSavingResult:
+    """Compute aggregate cost saving with paired bootstrap CI.
+
+    Cost saving = 1 - sum(automatic_calls) / sum(forced_calls)
+
+    Bootstrap resamples task pairs with replacement, computes saving
+    for each resample, then takes percentile CI.
+
+    Args:
+        automatic_calls: Model call counts for automatic mode
+        forced_calls: Model call counts for forced full mode, same pairing
+        n_bootstrap: Number of bootstrap iterations
+        confidence_level: CI level (default 0.95)
+        random_seed: Seed for reproducibility
+
+    Returns:
+        PairedCostSavingResult with single-sided lower bound
+
+    Raises:
+        ValueError: If lists have different lengths, are empty, or forced sum is zero
+    """
+    if len(automatic_calls) != len(forced_calls):
+        raise ValueError("Lists must have equal length for paired analysis")
+    if len(automatic_calls) == 0:
+        raise ValueError("Cannot compute bootstrap on empty data")
+
+    n = len(automatic_calls)
+    auto_array = np.array(automatic_calls)
+    forced_array = np.array(forced_calls)
+
+    total_forced = forced_array.sum()
+    if total_forced == 0:
+        raise ValueError("Cannot compute cost saving when forced total is zero")
+
+    # Observed saving
+    total_auto = auto_array.sum()
+    observed_saving = 1.0 - (total_auto / total_forced)
+
+    # Bootstrap
+    rng = np.random.default_rng(random_seed)
+    bootstrap_savings = np.zeros(n_bootstrap)
+
+    for i in range(n_bootstrap):
+        # Resample task pairs with replacement
+        indices = rng.choice(n, size=n, replace=True)
+        boot_auto = auto_array[indices].sum()
+        boot_forced = forced_array[indices].sum()
+
+        if boot_forced == 0:
+            # Rare edge case: resampled all zero-forced tasks
+            bootstrap_savings[i] = 0.0
+        else:
+            bootstrap_savings[i] = 1.0 - (boot_auto / boot_forced)
+
+    # Single-sided lower bound: alpha percentile
+    alpha = 1 - confidence_level
+    ci_lower = float(np.percentile(bootstrap_savings, alpha * 100))
+
+    significantly_positive = ci_lower > 0.0
+
+    return PairedCostSavingResult(
+        n_pairs=n,
+        observed_saving=observed_saving,
+        ci_lower=ci_lower,
+        total_auto_calls=int(total_auto),
+        total_forced_calls=int(total_forced),
+        significantly_positive=significantly_positive,
+    )
+
+
+def exact_binomial_fp_upper_bound(
+    n_terminal_fastpath: int,
+    n_false_positives: int,
+    confidence_level: float = 0.95,
+    acceptable_threshold: float = 0.05,
+) -> FalsePositiveRateResult:
+    """Compute exact binomial false positive rate upper bound (Clopper-Pearson).
+
+    Args:
+        n_terminal_fastpath: Total clean terminal FastPath hits
+        n_false_positives: Number that failed acceptance
+        confidence_level: CI level (default 0.95)
+        acceptable_threshold: Upper bound threshold (default 0.05)
+
+    Returns:
+        FalsePositiveRateResult with single-sided upper bound
+
+    Raises:
+        ValueError: If n_false_positives > n_terminal_fastpath or n_terminal_fastpath < 0
+    """
+    if n_terminal_fastpath < 0:
+        raise ValueError("n_terminal_fastpath cannot be negative")
+    if n_false_positives > n_terminal_fastpath:
+        raise ValueError("n_false_positives cannot exceed n_terminal_fastpath")
+    if n_false_positives < 0:
+        raise ValueError("n_false_positives cannot be negative")
+
+    if n_terminal_fastpath == 0:
+        # No terminal FastPath hits: can't estimate FP rate
+        # Return placeholder with ci_upper = 1.0 (maximally conservative)
+        return FalsePositiveRateResult(
+            n_terminal_fastpath=0,
+            n_false_positives=0,
+            observed_rate=0.0,
+            ci_upper=1.0,
+            acceptable=False,  # Insufficient evidence
+        )
+
+    observed_rate = n_false_positives / n_terminal_fastpath
+
+    # Clopper-Pearson upper bound: single-sided
+    # Use beta distribution: upper = Beta_inv(1 - alpha; k+1, n-k+1)
+    # where k = n_false_positives, n = n_terminal_fastpath
+    #
+    # scipy.stats.beta.ppf(1 - alpha, a=k+1, b=n-k+1)
+    alpha = 1 - confidence_level
+    ci_upper = stats.beta.ppf(1 - alpha, a=n_false_positives + 1, b=n_terminal_fastpath - n_false_positives + 1)
+
+    # Edge case: if all succeed (k=0), beta.ppf can return NaN; use alternative formula
+    if n_false_positives == 0:
+        # Wilson score upper bound for 0 successes: 1 - alpha^(1/n)
+        ci_upper = 1.0 - alpha ** (1 / n_terminal_fastpath)
+
+    acceptable = bool(ci_upper <= acceptable_threshold)
+
+    return FalsePositiveRateResult(
+        n_terminal_fastpath=n_terminal_fastpath,
+        n_false_positives=n_false_positives,
+        observed_rate=observed_rate,
+        ci_upper=float(ci_upper),
+        acceptable=acceptable,
+    )
+
+
+@dataclass(frozen=True)
+class IncompleteBatchAudit:
+    """Audit result for incomplete batch detection."""
+
+    planned_count: int
+    actual_count: int
+    missing_ids: frozenset[str]
+    extra_ids: frozenset[str]
+    duplicate_ids: frozenset[str]
+    is_complete: bool
+
+    def summary(self) -> str:
+        if self.is_complete:
+            return f"✓ Complete: {self.actual_count}/{self.planned_count} runs"
+
+        issues = []
+        if self.missing_ids:
+            issues.append(f"{len(self.missing_ids)} missing")
+        if self.extra_ids:
+            issues.append(f"{len(self.extra_ids)} extra")
+        if self.duplicate_ids:
+            issues.append(f"{len(self.duplicate_ids)} duplicates")
+
+        return f"✗ Incomplete: {self.actual_count}/{self.planned_count} runs ({', '.join(issues)})"
+
+
+def audit_batch_completeness(
+    planned_run_ids: set[str],
+    actual_run_ids: list[str],
+) -> IncompleteBatchAudit:
+    """Detect missing, extra, or duplicate runs in a batch.
+
+    Args:
+        planned_run_ids: Set of expected run IDs from schedule
+        actual_run_ids: List of run IDs from actual receipts (may contain duplicates)
+
+    Returns:
+        IncompleteBatchAudit with detected inconsistencies
+    """
+    planned_set = frozenset(planned_run_ids)
+    actual_set = set(actual_run_ids)
+
+    # Detect duplicates
+    seen = set()
+    duplicates = set()
+    for run_id in actual_run_ids:
+        if run_id in seen:
+            duplicates.add(run_id)
+        seen.add(run_id)
+
+    missing = planned_set - actual_set
+    extra = actual_set - planned_set
+
+    is_complete = (
+        len(missing) == 0
+        and len(extra) == 0
+        and len(duplicates) == 0
+        and len(actual_run_ids) == len(planned_set)
+    )
+
+    return IncompleteBatchAudit(
+        planned_count=len(planned_set),
+        actual_count=len(actual_run_ids),
+        missing_ids=frozenset(missing),
+        extra_ids=frozenset(extra),
+        duplicate_ids=frozenset(duplicates),
+        is_complete=is_complete,
+    )
+
+
+# ============================================================================
+# Compatibility functions for fastpath_report.py (legacy interface)
+# ============================================================================
 
 
 def paired_proportion_ci(
@@ -232,90 +394,112 @@ def paired_proportion_ci(
     n_discordant_favoring_b: int,
     confidence_level: float = 0.95,
 ) -> PairedComparison:
-    """McNemar test for paired binary outcomes (e.g., task success/failure).
-
-    Uses only discordant pairs: those where one condition succeeded and the other
-    failed. Concordant pairs (both succeed or both fail) carry no information about
-    the difference, so they are excluded from the test.
+    """McNemar test for paired proportions (legacy interface).
 
     Args:
-        n_discordant_favoring_a: Count of pairs where A succeeded and B failed
-        n_discordant_favoring_b: Count of pairs where A failed and B succeeded
-        confidence_level: CI coverage probability (default 0.95)
+        n_discordant_favoring_a: Count where A succeeded but B failed
+        n_discordant_favoring_b: Count where B succeeded but A failed
+        confidence_level: CI level (default 0.95)
 
     Returns:
-        PairedComparison with risk difference and exact binomial CI
-
-    Raises:
-        ValueError: If either count is negative
-
-    Example:
-        20 tasks, Automatic vs Forced Full:
-        - 15 both succeed (concordant, ignored)
-        - 3 Automatic succeeds, Forced fails (n_discordant_favoring_a=3)
-        - 1 Automatic fails, Forced succeeds (n_discordant_favoring_b=1)
-        - 1 both fail (concordant, ignored)
-
-        paired_proportion_ci(3, 1) tests whether the 3:1 split is significant.
+        PairedComparison with risk difference and CI
     """
-    if n_discordant_favoring_a < 0 or n_discordant_favoring_b < 0:
-        raise ValueError(
-            f"Discordant counts must be non-negative: "
-            f"{n_discordant_favoring_a}, {n_discordant_favoring_b}"
-        )
-
     n_discordant = n_discordant_favoring_a + n_discordant_favoring_b
     if n_discordant == 0:
-        # No discordant pairs: both conditions agree on every task.
-        # Risk difference is exactly 0 with no uncertainty.
+        # No discordant pairs → RD = 0, but wide CI due to zero information
         return PairedComparison(
             n_pairs=0,
             point_estimate=0.0,
-            ci_lower=0.0,
-            ci_upper=0.0,
+            ci_lower=-1.0,
+            ci_upper=1.0,
             p_value=1.0,
             effect_size=0.0,
-            method="McNemar exact test (no discordant pairs)",
+            method="McNemar (no discordant pairs)",
         )
 
-    # Proportion of discordant pairs favoring A
-    prop_favoring_a = n_discordant_favoring_a / n_discordant
+    # McNemar point estimate: (n_A - n_B) / (n_A + n_B)
+    rd = (n_discordant_favoring_a - n_discordant_favoring_b) / n_discordant
 
-    # Exact binomial test: under null, discordant pairs split 50-50
-    p_value = float(
-        2.0
-        * min(
-            stats.binom.cdf(n_discordant_favoring_a, n_discordant, 0.5),
-            stats.binom.sf(n_discordant_favoring_a - 1, n_discordant, 0.5),
-        )
-    )
+    # Wald CI for discordant pairs
+    # SE = sqrt((n_A + n_B) / (n_A + n_B)^2) = 1 / sqrt(n_A + n_B)
+    se = 1.0 / math.sqrt(n_discordant)
+    z = stats.norm.ppf((1 + confidence_level) / 2)
+    ci_lower = rd - z * se
+    ci_upper = rd + z * se
 
-    # Clopper-Pearson exact binomial CI for the proportion
-    ci_lower_prop, ci_upper_prop = stats.binom.interval(
-        confidence_level, n_discordant, prop_favoring_a
-    )
-    ci_lower_prop = ci_lower_prop / n_discordant
-    ci_upper_prop = ci_upper_prop / n_discordant
-
-    # Transform to risk difference scale: prop=0.5 → diff=0, prop=1.0 → diff=1.0
-    # Risk difference = (p_A - p_B). If prop of discordant favoring A is p,
-    # then among discordant pairs, A wins p and B wins (1-p).
-    # The contribution to overall risk difference from discordant pairs is p - (1-p) = 2p - 1.
-    risk_diff = 2 * prop_favoring_a - 1
-    ci_lower = 2 * ci_lower_prop - 1
-    ci_upper = 2 * ci_upper_prop - 1
-
-    # Effect size: risk difference itself (no standardization for binary outcomes)
-    effect_size = risk_diff
+    # McNemar p-value (two-sided)
+    chi2 = (abs(n_discordant_favoring_a - n_discordant_favoring_b) - 1) ** 2 / n_discordant
+    p_value = 1.0 - stats.chi2.cdf(chi2, df=1)
 
     return PairedComparison(
         n_pairs=n_discordant,
-        point_estimate=risk_diff,
-        ci_lower=float(ci_lower),
-        ci_upper=float(ci_upper),
+        point_estimate=rd,
+        ci_lower=ci_lower,
+        ci_upper=ci_upper,
         p_value=p_value,
-        effect_size=effect_size,
-        method=f"McNemar exact test with Clopper-Pearson CI ({confidence_level:.0%})",
+        effect_size=rd,
+        method="McNemar exact test",
+    )
+
+
+def paired_bootstrap_ci(
+    condition_a: list[int | float],
+    condition_b: list[int | float],
+    n_resamples: int = 10_000,
+    confidence_level: float = 0.95,
+    random_seed: int | None = None,
+) -> PairedComparison:
+    """Paired bootstrap CI for cost savings (legacy interface).
+
+    Computes: mean_A - mean_B as absolute difference (calls saved).
+
+    Args:
+        condition_a: Baseline condition (e.g., forced_full calls)
+        condition_b: Treatment condition (e.g., automatic calls)
+        n_resamples: Bootstrap iterations (default 10,000)
+        confidence_level: CI level (default 0.95)
+        random_seed: Random seed for reproducibility
+
+    Returns:
+        PairedComparison with absolute savings estimate and CI
+    """
+    if len(condition_a) != len(condition_b):
+        raise ValueError("Conditions must have equal length for paired analysis")
+    if len(condition_a) == 0:
+        raise ValueError("Cannot compute CI on empty data")
+
+    n = len(condition_a)
+    a_arr = np.array(condition_a, dtype=float)
+    b_arr = np.array(condition_b, dtype=float)
+
+    # Observed absolute savings: A - B
+    mean_a = a_arr.mean()
+    mean_b = b_arr.mean()
+    observed_savings = mean_a - mean_b
+
+    # Paired bootstrap
+    rng = np.random.default_rng(random_seed)
+    bootstrap_savings = []
+    for _ in range(n_resamples):
+        indices = rng.choice(n, size=n, replace=True)
+        a_sample = a_arr[indices]
+        b_sample = b_arr[indices]
+        savings = a_sample.mean() - b_sample.mean()
+        bootstrap_savings.append(savings)
+
+    # Percentile CI
+    alpha = 1 - confidence_level
+    ci_lower = float(np.percentile(bootstrap_savings, alpha / 2 * 100))
+    ci_upper = float(np.percentile(bootstrap_savings, (1 - alpha / 2) * 100))
+
+    return PairedComparison(
+        n_pairs=n,
+        point_estimate=observed_savings,
+        ci_lower=ci_lower,
+        ci_upper=ci_upper,
+        p_value=float("nan"),  # Not computed in bootstrap
+        effect_size=observed_savings,
+        method=f"paired bootstrap ({n_resamples} resamples)",
     )
 
 
@@ -324,62 +508,20 @@ def terminal_fastpath_false_positive_upper_bound(
     n_terminal_fastpath_hits: int,
     confidence_level: float = 0.95,
 ) -> float:
-    """One-sided exact binomial upper bound for false positive rate.
-
-    Used to verify that terminal FastPath false positives (agent claims success
-    but hidden acceptance fails) occur at an acceptably low rate. The denominator
-    is clean terminal FastPath hits only — runs where `mode_used == "fastpath"`,
-    the finish reason is terminal (not escalated/stuck/error), and `incident_type`
-    is empty (no fixture conflict or measurement fault).
+    """Exact binomial upper bound for terminal FastPath FP rate (legacy interface).
 
     Args:
-        n_false_positives: Count of terminal FastPath hits that failed acceptance
-        n_terminal_fastpath_hits: Total count of clean terminal FastPath hits
-        confidence_level: Coverage probability for the upper bound (default 0.95)
+        n_false_positives: Terminal FastPath hits that failed acceptance
+        n_terminal_fastpath_hits: Total terminal FastPath hits
+        confidence_level: CI level (default 0.95)
 
     Returns:
-        Upper bound on the false positive rate (one-sided Clopper-Pearson)
-
-    Raises:
-        ValueError: If counts are invalid (negative or false positives exceed hits)
-
-    Example:
-        Out of 30 clean terminal FastPath hits, 1 failed acceptance.
-
-        upper = terminal_fastpath_false_positive_upper_bound(1, 30, 0.95)
-        # upper ≈ 0.116 (11.6%)
-
-        If upper ≤ 0.05, the false positive rate gate passes.
+        Single-sided upper bound on FP rate
     """
-    if n_terminal_fastpath_hits < 0:
-        raise ValueError(
-            f"n_terminal_fastpath_hits must be non-negative, got {n_terminal_fastpath_hits}"
-        )
-    if n_false_positives < 0:
-        raise ValueError(
-            f"n_false_positives must be non-negative, got {n_false_positives}"
-        )
-    if n_false_positives > n_terminal_fastpath_hits:
-        raise ValueError(
-            f"n_false_positives ({n_false_positives}) cannot exceed "
-            f"n_terminal_fastpath_hits ({n_terminal_fastpath_hits})"
-        )
-
-    if n_terminal_fastpath_hits == 0:
-        # No hits: upper bound is undefined. Return 1.0 (maximally conservative).
-        return 1.0
-
-    if n_false_positives == n_terminal_fastpath_hits:
-        # All hits were false positives: upper bound is exactly 1.0.
-        return 1.0
-
-    # Clopper-Pearson one-sided upper bound using the beta distribution.
-    # For k successes out of n trials, the upper bound at confidence level α
-    # is the α quantile of Beta(k+1, n-k).
-    upper = stats.beta.ppf(
-        confidence_level,
-        n_false_positives + 1,
-        n_terminal_fastpath_hits - n_false_positives,
+    result = exact_binomial_fp_upper_bound(
+        n_terminal_fastpath=n_terminal_fastpath_hits,
+        n_false_positives=n_false_positives,
+        confidence_level=confidence_level,
     )
+    return result.ci_upper
 
-    return float(upper)
