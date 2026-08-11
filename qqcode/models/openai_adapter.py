@@ -124,14 +124,23 @@ def _strictify(node: Any) -> Any:
     """Return a copy of a JSON schema that satisfies OpenAI's strict mode.
 
     Strict mode requires every object to carry `additionalProperties: false`
-    explicitly. Canonical specs are written to Anthropic's `input_schema`
-    conventions, which have no such requirement, so the constraint is injected
-    here rather than duplicated into every OutputSpec.
+    explicitly and every declared property to be required. Canonical specs are
+    written to Anthropic's `input_schema` conventions, which have no such
+    requirement, so the constraints are injected here rather than duplicated
+    into every OutputSpec.
     """
     if isinstance(node, dict):
         out = {k: _strictify(v) for k, v in node.items()}
         if out.get("type") == "object":
             out.setdefault("additionalProperties", False)
+            properties = out.get("properties")
+            if isinstance(properties, dict):
+                required = out.get("required")
+                required_names = list(required) if isinstance(required, list) else []
+                required_names.extend(
+                    name for name in properties if name not in required_names
+                )
+                out["required"] = required_names
         return out
     if isinstance(node, list):
         return [_strictify(v) for v in node]

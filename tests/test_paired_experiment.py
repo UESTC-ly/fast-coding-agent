@@ -4,14 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from benchmarks.run_paired_experiment import (
     ExperimentConfig,
     PairedRun,
+    _paired_run_to_dict,
     assign_orders,
     load_results,
-    _paired_run_to_dict,
 )
 
 

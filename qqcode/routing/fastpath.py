@@ -79,6 +79,12 @@ MAX_PREFETCH_RESOLVED_FILES = 3
 # is being cheap: a repository vendoring a virtualenv can hold >100k files.
 MAX_PREFETCH_SCAN_DEPTH = 4
 
+# Structured operations keep routine edits local. Full replacement remains
+# available for genuinely new files and small existing files, but is bounded.
+MAX_FULL_REPLACE_CHARS = 4_000
+MAX_PATCH_OPERATIONS = 20
+MAX_PATCH_BYTES = 40_000
+
 # Directories never worth searching for task context: build artefacts, vendored
 # dependencies, and caches. Skipping them also removes the main source of
 # ambiguous basename collisions (every venv has its own `config.py`).
@@ -126,6 +132,7 @@ class EscalationReason:
     DECLINED = "declined"
     # Applying the patch never got far enough to check anything
     WRITE_ERROR = "write_error"
+    PATCH_OPERATION_ERROR = "patch_operation_error"
     # Condition 3 — diff exceeded the expected set
     UNEXPECTED_MODIFICATIONS = "unexpected_modifications"
     ACCEPTANCE_TAMPERING = "acceptance_tampering"
@@ -158,7 +165,9 @@ PATCH_OUTPUT_SPEC = OutputSpec(
     tool_name=PATCH_TOOL_NAME,
     schema={
         "type": "object",
-        "required": ["reasoning", "files"],
+        # Both fields are accepted during protocol migration; runtime requires
+        # one of ``operations`` or legacy ``files``.
+        "required": ["reasoning"],
         "properties": {
             "reasoning": {
                 "type": "string",
@@ -167,13 +176,28 @@ PATCH_OUTPUT_SPEC = OutputSpec(
                     "pass, explain what is missing here and return an empty files array."
                 ),
             },
-            "files": {
+            "operations": {
                 "type": "array",
                 "description": (
-                    "Complete replacement content for each file to write. Paths are "
-                    "relative to the repository root. Empty means the task needs more "
+                    "Preferred local edit operations. Empty means the task needs more "
                     "than one pass."
                 ),
+                "items": {
+                    "type": "object",
+                    "required": ["op", "path"],
+                    "properties": {
+                        "op": {"type": "string", "enum": ["replace_exact", "create_file", "full_replace"]},
+                        "path": {"type": "string"},
+                        "old_string": {"type": "string"},
+                        "new_string": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                },
+            },
+            # Optional legacy field: fake adapters and stored traces from the
+            # pre-operation protocol remain readable during the migration.
+            "files": {
+                "type": "array",
                 "items": {
                     "type": "object",
                     "required": ["path", "content"],
@@ -199,16 +223,23 @@ class FastPathResult:
     # Populated only when success is False.
     escalation_reason: str = ""
     diagnostic: dict[str, str] = field(default_factory=dict)
+    verification_status: str = "not_run"
 
     @property
     def escalated(self) -> bool:
         return not self.success
 
 
+class PatchOperationError(ValueError):
+    """A model-supplied local edit cannot be applied safely."""
+
+
 SYSTEM_PROMPT = f"""You are a FastPath coding agent. You get exactly one attempt.
 
-Produce a complete patch by calling {PATCH_TOOL_NAME}. Rules:
-- Write full replacement content for each file, not a diff.
+Produce a local patch by calling {PATCH_TOOL_NAME}. Rules:
+- Prefer replace_exact for an existing file; old_string must match exactly once.
+- Use create_file only when the target does not exist.
+- Use full_replace only for a new file or a small existing file under the size limit.
 - Do not explore, ask questions, or plan for a second pass.
 - Touch only files the task requires. Do not refactor or reformat code the task
   did not ask about.
@@ -510,7 +541,13 @@ def execute_fastpath(
         )
 
     reasoning = str(patch.get("reasoning", ""))
-    files = _extract_files(patch)
+    try:
+        operations = _normalize_operations(patch)
+    except PatchOperationError as exc:
+        return _escalate(
+            EscalationReason.PATCH_OPERATION_ERROR,
+            {"error": str(exc), "reasoning": reasoning},
+        )
 
     if completion.stop_reason == TRUNCATED_STOP_REASON:
         # A truncated patch may look well-formed while missing its tail; writing
@@ -520,7 +557,7 @@ def execute_fastpath(
             {"stop_reason": str(completion.stop_reason), "reasoning": reasoning},
         )
 
-    if not files:
+    if not operations:
         # The model took the documented exit: one pass is not enough.
         return _escalate(EscalationReason.DECLINED, {"reasoning": reasoning})
 
@@ -529,7 +566,7 @@ def execute_fastpath(
     # a `conftest.py` there and run arbitrary code during test collection. The
     # harness would overwrite and clean up its own files, but collection happens
     # in between. Refuse the patch outright.
-    intruding = sorted(p for p in files if is_acceptance_path(p))
+    intruding = sorted(p for p in _operation_paths(operations) if is_acceptance_path(p))
     if intruding:
         return _escalate(
             EscalationReason.ACCEPTANCE_TAMPERING,
@@ -542,14 +579,13 @@ def execute_fastpath(
 
     # ---- Apply to the shadow ----
     try:
-        for path, content in files.items():
-            workspace.write_file(path, content)
+        apply_patch_operations(operations, workspace)
     except Exception as exc:
         return _escalate(
-            EscalationReason.WRITE_ERROR,
+            EscalationReason.PATCH_OPERATION_ERROR,
             {
                 "error": f"{type(exc).__name__}: {exc}",
-                "attempted": ",".join(sorted(files)),
+                "attempted": ",".join(sorted(_operation_paths(operations))),
                 "reasoning": reasoning,
             },
         )
@@ -673,6 +709,154 @@ def _extract_files(patch: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+def _normalize_operations(patch: dict[str, Any]) -> list[dict[str, str]]:
+    """Normalize the current operation protocol and legacy full-file payloads."""
+    if "operations" in patch:
+        raw = patch.get("operations")
+        if not isinstance(raw, list):
+            raise PatchOperationError("operations must be an array")
+        operations: list[dict[str, str]] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                raise PatchOperationError("each operation must be an object")
+            op = entry.get("op")
+            path = entry.get("path")
+            if not isinstance(op, str) or not isinstance(path, str):
+                raise PatchOperationError("each operation requires string op and path")
+            operation = {key: value for key, value in entry.items() if isinstance(value, str)}
+            operation["op"] = op
+            operation["path"] = path
+            operations.append(operation)
+        return operations
+
+    # Compatibility with the original one-shot full replacement contract.
+    return [
+        {"op": "full_replace", "path": path, "content": content}
+        for path, content in _extract_files(patch).items()
+    ]
+
+
+def _operation_paths(operations: list[dict[str, str]]) -> set[str]:
+    return {operation.get("path", "") for operation in operations}
+
+
+def _protected_patch_path(path: str) -> bool:
+    """Reject paths that are unsafe even before a workspace guard sees them."""
+    candidate = Path(path)
+    if not path or candidate.is_absolute() or ".." in candidate.parts:
+        return True
+    parts = tuple(part.lower() for part in candidate.parts)
+    if any(part == ".git" or part.startswith(".env") for part in parts):
+        return True
+    if candidate.as_posix().lower() == ".qqcode/checks.toml":
+        return True
+    basename = candidate.name.lower()
+    return basename in {"credentials.json", "credentials.toml", ".netrc"} or "credential" in basename
+
+
+def apply_patch_operations(
+    operations: list[dict[str, Any]],
+    workspace: Workspace,
+) -> frozenset[str]:
+    """Validate and atomically apply bounded local edit operations.
+
+    All reads, path checks, match checks, and quota checks happen before the
+    first write. A malformed or conflicting batch therefore cannot leave a
+    partial candidate in the shadow.
+    """
+    if not isinstance(operations, list) or not operations:
+        raise PatchOperationError("operations must be a non-empty array")
+    if len(operations) > MAX_PATCH_OPERATIONS:
+        raise PatchOperationError(f"too many operations: {len(operations)} > {MAX_PATCH_OPERATIONS}")
+
+    normalized: list[dict[str, str]] = []
+    paths: list[str] = []
+    for raw in operations:
+        if not isinstance(raw, dict):
+            raise PatchOperationError("each operation must be an object")
+        op = raw.get("op")
+        path = raw.get("path")
+        if not isinstance(op, str) or op not in {"replace_exact", "create_file", "full_replace"}:
+            raise PatchOperationError(f"unsupported operation: {op!r}")
+        if not isinstance(path, str) or _protected_patch_path(path):
+            raise PatchOperationError(f"protected or invalid path: {path!r}")
+        if path in paths:
+            raise PatchOperationError(f"conflicting operations target {path!r}")
+        paths.append(path)
+        normalized.append({key: value for key, value in raw.items() if isinstance(value, str)})
+
+    prepared: list[tuple[str, str]] = []
+    total_bytes = 0
+    for operation in normalized:
+        op = operation["op"]
+        path = operation["path"]
+        target = (Path(workspace.root) / path).resolve()
+        try:
+            target.relative_to(Path(workspace.root).resolve())
+        except ValueError as exc:
+            raise PatchOperationError(f"path escapes workspace: {path}") from exc
+        exists = target.exists()
+        if op == "replace_exact":
+            old = operation.get("old_string")
+            new = operation.get("new_string")
+            if not isinstance(old, str) or not old:
+                raise PatchOperationError("replace_exact requires non-empty old_string")
+            if not isinstance(new, str):
+                raise PatchOperationError("replace_exact requires string new_string")
+            if not exists:
+                raise PatchOperationError(f"target does not exist: {path}")
+            try:
+                original = workspace.read_file(path)
+            except Exception as exc:
+                raise PatchOperationError(f"cannot read {path}: {exc}") from exc
+            matches = original.count(old)
+            if matches != 1:
+                raise PatchOperationError(f"old_string must appear exactly once in {path} (found {matches})")
+            content = original.replace(old, new, 1)
+        elif op == "create_file":
+            if exists:
+                raise PatchOperationError(f"target already exists: {path}")
+            raw_content = operation.get("content")
+            if not isinstance(raw_content, str):
+                raise PatchOperationError("create_file requires string content")
+            content = raw_content
+        else:
+            raw_content = operation.get("content")
+            if not isinstance(raw_content, str):
+                raise PatchOperationError("full_replace requires string content")
+            content = raw_content
+            if exists:
+                try:
+                    current_size = len(workspace.read_file(path))
+                except Exception as exc:
+                    raise PatchOperationError(f"cannot read {path}: {exc}") from exc
+                if current_size > MAX_FULL_REPLACE_CHARS:
+                    raise PatchOperationError(f"full_replace size limit exceeded for {path}")
+        if len(content) > MAX_FULL_REPLACE_CHARS and op != "create_file":
+            raise PatchOperationError(f"full_replace size limit exceeded for {path}")
+        total_bytes += len(content.encode("utf-8"))
+        prepared.append((path, content))
+
+    if total_bytes > MAX_PATCH_BYTES:
+        raise PatchOperationError(f"patch byte quota exceeded: {total_bytes} > {MAX_PATCH_BYTES}")
+    quota = getattr(workspace, "quota", None)
+    if quota is not None:
+        if quota.files_written + len(prepared) > quota.max_files:
+            raise PatchOperationError("workspace write quota exhausted")
+        if quota.total_bytes + total_bytes > quota.max_total_bytes:
+            raise PatchOperationError("workspace byte quota exceeded")
+        for _, content in prepared:
+            if content.count("\n") + 1 > quota.max_lines_per_file:
+                raise PatchOperationError("workspace line quota exceeded")
+
+    for path, content in prepared:
+        try:
+            workspace.write_file(path, content)
+        except Exception as exc:
+            raise PatchOperationError(f"cannot write {path}: {exc}") from exc
+    return frozenset(paths)
+
+
 def build_escalation_context(result: FastPathResult, task: str) -> str:
     """Render a failed attempt as prompt text for Full Agent.
 
@@ -690,9 +874,25 @@ def build_escalation_context(result: FastPathResult, task: str) -> str:
     ]
     if result.diagnostic:
         lines.append("Diagnostics:")
-        lines.extend(f"  {k}: {v}" for k, v in sorted(result.diagnostic.items()))
+        lines.extend(
+            f"  {k}: {_redact_escalation_text(v)}"
+            for k, v in sorted(result.diagnostic.items())
+        )
     lines.append(
         "The workspace has been reset to its original state. Treat the above as "
         "evidence about the task, not as a starting point to repair."
     )
     return "\n".join(lines)
+
+
+def _redact_escalation_text(value: str) -> str:
+    """Bound and redact diagnostics before they enter another model prompt."""
+    redacted = re.sub(
+        r"(?i)(api[_ -]?key|token|secret|password|credential)(\s*[:=]\s*)[^\s,;]+",
+        r"\1=<redacted>",
+        value,
+    )
+    redacted = re.sub(r"qqcode_shadow_[^\s/]+", "<shadow>", redacted)
+    redacted = re.sub(r"(?i)\b(?:sk|xoxb)-[A-Za-z0-9_-]+", "<redacted>", redacted)
+    redacted = " ".join(redacted.split())
+    return redacted[:3000] + ("..." if len(redacted) > 3000 else "")

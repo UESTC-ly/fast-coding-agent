@@ -344,9 +344,10 @@ class TestCheckpointsFireEndToEnd:
         assert all(existed for _label, _turn, existed in seen)
 
     def test_successful_fastpath_checkpoints(self, tmp_path: Path) -> None:
-        from tests.test_orchestrator import patch_ok
+        from tests.test_orchestrator import _enable_project_checks, patch_ok
 
         (tmp_path / "main.py").write_text("def main(): pass\n")
+        _enable_project_checks(tmp_path)
 
         seen, _result = self._run(tmp_path, [patch_ok()], mode="fast")
 

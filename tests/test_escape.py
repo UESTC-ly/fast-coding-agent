@@ -130,6 +130,13 @@ def repo(tmp_path: Path) -> Path:
     (root / "keep.py").write_text("UNTOUCHED = 1\n")
     (root / "pkg").mkdir()
     (root / "pkg" / "mod.py").write_text("X = 0\n")
+    config = root / ".qqcode" / "checks.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        "version = 1\n[[checks]]\nname = 'fixture-check'\n"
+        "paths = ['**/*.py']\n"
+        "command = ['python', '-c', 'raise SystemExit(0)']\ntimeout = 30\n"
+    )
     for cmd in (["git", "init", "-q"], ["git", "add", "."],
                 ["git", "commit", "-qm", "init"]):
         subprocess.run(cmd, cwd=root, check=True, capture_output=True, env=_GIT_ENV)

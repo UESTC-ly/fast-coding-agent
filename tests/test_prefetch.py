@@ -36,6 +36,16 @@ from qqcode.tools.builtins import default_registry
 from qqcode.workspace.worktree import WorktreeWorkspace
 
 
+def _enable_project_checks(root: Path) -> None:
+    config = root / ".qqcode" / "checks.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        "version = 1\n[[checks]]\nname = 'fixture-check'\n"
+        "paths = ['**/*.py']\n"
+        "command = ['python', '-c', 'raise SystemExit(0)']\ntimeout = 30\n"
+    )
+
+
 @pytest.fixture
 def workspace(tmp_path: Path) -> WorktreeWorkspace:
     """A workspace with a small, realistic file tree."""
@@ -450,6 +460,7 @@ class TestReachableFromRunTask:
     @pytest.fixture
     def repo(self, tmp_path: Path) -> Path:
         (tmp_path / "calc.py").write_text("def divide(a, b):\n    return a / b\n")
+        _enable_project_checks(tmp_path)
         return tmp_path
 
     def test_mode_fast_prompt_contains_the_resolved_file(self, repo: Path) -> None:
@@ -555,6 +566,7 @@ class TestAdvisoryHintReachesThePrompt:
     @pytest.fixture
     def repo(self, tmp_path: Path) -> Path:
         (tmp_path / "saferepr.py").write_text("def saferepr(obj):\n    return repr(obj)\n")
+        _enable_project_checks(tmp_path)
         return tmp_path
 
     def test_statement_naming_no_file_still_gets_code_in_the_prompt(self, repo: Path) -> None:

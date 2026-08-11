@@ -45,7 +45,7 @@ console = Console()
 SHELL_ENV: dict[str, str] = dict(os.environ)
 
 
-@app.callback(invoke_without_command=True)
+@app.callback(invoke_without_command=True)  # type: ignore[untyped-decorator]
 def run(
     ctx: typer.Context,
     task: Annotated[str, typer.Option("--task", "-t", help="Task description")] = "",
@@ -262,7 +262,7 @@ def _display_result(result: RunResult) -> None:
 # --------------------------------------------------------------------------
 
 
-@trace_app.command("replay")
+@trace_app.command("replay")  # type: ignore[untyped-decorator]
 def trace_replay(
     repo: Annotated[Path, typer.Option("--repo", "-r", help="Repo root")] = Path("."),
     sweep: Annotated[str, typer.Option("--sweep", help="tau|length|files")] = "tau",
@@ -371,7 +371,7 @@ def trace_replay(
         console.print(sk_table)
 
 
-@trace_app.command("stats")
+@trace_app.command("stats")  # type: ignore[untyped-decorator]
 def trace_stats(
     repo: Annotated[Path, typer.Option("--repo", "-r", help="Repo root")] = Path("."),
 ) -> None:

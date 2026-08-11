@@ -46,6 +46,16 @@ from qqcode.routing.locate import (
 from qqcode.workspace.worktree import WorktreeWorkspace
 
 
+def _enable_project_checks(root: Path) -> None:
+    config = root / ".qqcode" / "checks.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        "version = 1\n[[checks]]\nname = 'fixture-check'\n"
+        "paths = ['**/*.py']\n"
+        "command = ['python', '-c', 'raise SystemExit(0)']\ntimeout = 30\n"
+    )
+
+
 def _tree(root: Path, files: dict[str, str]) -> Path:
     for rel, text in files.items():
         p = root / rel
@@ -57,7 +67,7 @@ def _tree(root: Path, files: dict[str, str]) -> Path:
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     """A tree shaped like the real fixtures: source plus a mirroring test dir."""
-    return _tree(
+    root = _tree(
         tmp_path,
         {
             "src/pkg/saferepr.py": "def saferepr(obj):\n    return repr(obj)\n",
@@ -71,6 +81,8 @@ def repo(tmp_path: Path) -> Path:
             ),
         },
     )
+    _enable_project_checks(root)
+    return root
 
 
 class TestTokenisation:

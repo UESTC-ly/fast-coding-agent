@@ -11,8 +11,10 @@ Output: FastPath or FullAgent decision + file hints for shadow workspace.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from pathlib import Path
 
 from qqcode.events import AgentEvent, EventCallback, emit
 from qqcode.models.billing import BilledClient
@@ -26,6 +28,11 @@ from qqcode.models.protocol import (
     ToolUseContent,
 )
 from qqcode.skills import RoutingHint, SkillIndex
+from qqcode.verification.project_checks import (
+    ProjectCheckConfigError,
+    load_project_checks,
+    verification_capability,
+)
 
 
 class RoutingDecision(StrEnum):
@@ -55,6 +62,11 @@ class RoutingResult:
     l1_decision: str = ""       # Raw L1 verdict; may coexist with an L0 hint
     l1_confidence: float = 0.0  # Raw L1 confidence when L1 was consulted
     l2_override: bool = False   # True when L2 overruled L1
+    needs_exploration: bool = False
+    needs_execution: bool = False
+    needs_iteration: bool = False
+    risk_level: str = "unknown"
+    verification_required: bool = False
 
 
 # L0 static thresholds — defaults; override via RoutingThresholds for replay.
@@ -69,6 +81,22 @@ FULLMUST_KEYWORDS = frozenset({
     "debug complex",
     "multiple modules",
 })
+
+FULLMUST_PHRASES = (
+    "重构", "根因", "调查", "性能优化", "依赖升级", "迁移", "跨模块", "多轮", "迭代",
+    "root cause", "performance optimization", "optimize performance", "dependency upgrade",
+    "cross-module", "multiple modules", "until tests pass", "run tests and fix",
+)
+_FULLMUST_PATTERNS = (
+    re.compile(r"\brefactor(?:ing)?\b"),
+    re.compile(r"\broot[- ]cause\b|\binvestigat(?:e|ion|ing)\b"),
+    re.compile(r"\bperformance\b.*\b(?:optim|tuning|improv)"),
+    re.compile(r"\b(?:upgrade|update)\b.*\bdependenc"),
+    re.compile(r"\bdependenc\w*\b.*\b(?:upgrade|update)"),
+    re.compile(r"\b(?:migrat|redesign|rearchitect)\w*\b"),
+    re.compile(r"\b(?:cross|multiple|several)\s+(?:module|component|package)"),
+    re.compile(r"\b(?:until|iterat(?:e|ion|ive)|multi[- ]round)\b"),
+)
 
 
 @dataclass(frozen=True)
@@ -114,6 +142,11 @@ L1_CLASSIFIER_SPEC = OutputSpec(
                 "type": "string",
                 "description": "Why this routing decision",
             },
+            "needs_exploration": {"type": "boolean"},
+            "needs_execution": {"type": "boolean"},
+            "needs_iteration": {"type": "boolean"},
+            "risk_level": {"type": "string", "enum": ["low", "medium", "high"]},
+            "verification_required": {"type": "boolean"},
         },
     },
 )
@@ -125,6 +158,8 @@ def route_task(
     client: BilledClient | None = None,
     thresholds: RoutingThresholds | None = None,
     on_event: EventCallback | None = None,
+    *,
+    repo: Path | None = None,
 ) -> RoutingResult:
     """Route task through L0 → L1 → L2 pipeline.
 
@@ -143,14 +178,16 @@ def route_task(
     # L0: Static features
     l0_result = _l0_classify(task, skill_index, t)
     if l0_result:
-        return _add_prefetch_hint(l0_result, task, client, t, on_event=on_event)
+        return _repo_gate(
+            _add_prefetch_hint(l0_result, task, client, t, on_event=on_event), repo
+        )
 
     # L1: Cheap classifier (requires client)
     if client:
         l1_result = _l1_classify(task, client, on_event=on_event)
         if l1_result:
             # L2: Hard gate on L1 output
-            return _l2_gate(l1_result, t)
+            return _repo_gate(_l2_gate(l1_result, t), repo)
 
     # FastPath can only return a repository patch. When classification is
     # unavailable, preserve general Agent behavior rather than forcing an
@@ -173,7 +210,11 @@ def _l0_classify(
     """
     # Force FullAgent for complex keywords
     task_lower = task.lower()
-    if any(kw in task_lower for kw in FULLMUST_KEYWORDS):
+    if (
+        any(kw in task_lower for kw in FULLMUST_KEYWORDS)
+        or any(phrase in task_lower for phrase in FULLMUST_PHRASES)
+        or any(pattern.search(task_lower) for pattern in _FULLMUST_PATTERNS)
+    ):
         return RoutingResult(
             decision=RoutingDecision.FULLAGENT,
             confidence=1.0,
@@ -272,7 +313,7 @@ def _add_prefetch_hint(
             l0_reason=l0_result.reasoning,
         )
 
-    gated = _l2_gate(l1_result, thresholds)
+    gated = _l2_gate(l1_result, thresholds, allow_missing_files=True)
     if gated.decision is RoutingDecision.FULLAGENT:
         return replace(
             gated,
@@ -343,23 +384,47 @@ Output ONLY the classify_task tool call."""
     # Extract classification
     for block in completion.content:
         if isinstance(block, ToolUseContent) and block.name == "classify_task":
-            data = block.input
-            raw_decision = data["decision"]
-            raw_conf = float(data["confidence"])
-            return RoutingResult(
-                decision=RoutingDecision(raw_decision),
-                confidence=raw_conf,
-                files_hint=tuple(data.get("files", [])),
-                reasoning=data.get("reasoning", ""),
-                layer="l1_l2",
-                l1_decision=raw_decision,
-                l1_confidence=raw_conf,
-            )
+            try:
+                data = block.input
+                raw_decision = data["decision"]
+                raw_conf = float(data["confidence"])
+                files = data.get("files", [])
+                if (
+                    not isinstance(raw_decision, str)
+                    or not isinstance(files, list)
+                    or not all(isinstance(path, str) and path for path in files)
+                    or not 0.0 <= raw_conf <= 1.0
+                ):
+                    return None
+                decision = RoutingDecision(raw_decision)
+                return RoutingResult(
+                    decision=decision,
+                    confidence=raw_conf,
+                    files_hint=tuple(files),
+                    reasoning=str(data.get("reasoning", "")),
+                    layer="l1_l2",
+                    l1_decision=raw_decision,
+                    l1_confidence=raw_conf,
+                    needs_exploration=bool(data.get("needs_exploration", False)),
+                    needs_execution=bool(data.get("needs_execution", False)),
+                    needs_iteration=bool(data.get("needs_iteration", False)),
+                    risk_level=str(data.get("risk_level", "unknown")),
+                    verification_required=bool(
+                        data.get("verification_required", decision is RoutingDecision.FASTPATH)
+                    ),
+                )
+            except (KeyError, TypeError, ValueError):
+                return None
 
     return None
 
 
-def _l2_gate(l1_result: RoutingResult, thresholds: RoutingThresholds) -> RoutingResult:
+def _l2_gate(
+    l1_result: RoutingResult,
+    thresholds: RoutingThresholds,
+    *,
+    allow_missing_files: bool = False,
+) -> RoutingResult:
     """L2: Deterministic hard gate on L1 classification.
 
     Rules:
@@ -368,6 +433,28 @@ def _l2_gate(l1_result: RoutingResult, thresholds: RoutingThresholds) -> Routing
     - Otherwise: accept L1 decision
     """
     if l1_result.decision == RoutingDecision.FASTPATH:
+        if not l1_result.files_hint and not allow_missing_files:
+            return replace(
+                l1_result,
+                decision=RoutingDecision.FULLAGENT,
+                confidence=1.0,
+                reasoning="L2: FastPath requires explicit target files",
+                l2_override=True,
+            )
+        if (
+            l1_result.needs_exploration
+            or l1_result.needs_execution
+            or l1_result.needs_iteration
+            or l1_result.risk_level == "high"
+            or not l1_result.verification_required
+        ):
+            return replace(
+                l1_result,
+                decision=RoutingDecision.FULLAGENT,
+                confidence=1.0,
+                reasoning="L2: task requires exploration, execution, iteration, or reliable verification",
+                l2_override=True,
+            )
         if len(l1_result.files_hint) > thresholds.max_files:
             return RoutingResult(
                 decision=RoutingDecision.FULLAGENT,
@@ -392,3 +479,30 @@ def _l2_gate(l1_result: RoutingResult, thresholds: RoutingThresholds) -> Routing
             )
 
     return l1_result
+
+
+def _repo_gate(result: RoutingResult, repo: Path | None) -> RoutingResult:
+    """Require an applicable deterministic check before automatic FastPath."""
+    if repo is None or result.decision is not RoutingDecision.FASTPATH:
+        return result
+    paths = result.files_hint or result.prefetch_hint
+    capability = verification_capability(repo, frozenset(paths))
+    if capability in {"checks", "review_only"}:
+        return result
+    if not paths:
+        try:
+            if load_project_checks(repo):
+                # L0-approved locator routes may not know the file until the
+                # FastPath prompt is built. The post-patch gate checks the real
+                # diff against these commands, so allowing discovery here does
+                # not make an inapplicable command count as verification.
+                return result
+        except ProjectCheckConfigError:
+            capability = "verification_error"
+    return replace(
+        result,
+        decision=RoutingDecision.FULLAGENT,
+        confidence=1.0,
+        reasoning=f"L2: reliable verification unavailable ({capability})",
+        l2_override=True,
+    )

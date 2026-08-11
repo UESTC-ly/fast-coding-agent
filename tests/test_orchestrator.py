@@ -123,9 +123,20 @@ def l1_classify(decision: str = "fastpath", conf: float = 0.9) -> Completion:
 # Fixture
 # ---------------------------------------------------------------------------
 
+def _enable_project_checks(root: Path) -> None:
+    config = root / ".qqcode" / "checks.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        "version = 1\n[[checks]]\nname = 'fixture-check'\n"
+        "paths = ['**/*.py']\n"
+        "command = ['python', '-c', 'raise SystemExit(0)']\ntimeout = 30\n"
+    )
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     (tmp_path / "main.py").write_text("def main(): pass\n")
+    _enable_project_checks(tmp_path)
     return tmp_path
 
 
@@ -589,6 +600,7 @@ class TestSeedAcrossTurns:
         root = tmp_path / "r"
         root.mkdir()
         (root / "app.py").write_text("def greet(): pass\n")
+        _enable_project_checks(root)
         env = {
             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",

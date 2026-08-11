@@ -34,6 +34,7 @@ from qqcode.models.protocol import (
     ToolSpec,
     ToolUseContent,
 )
+from qqcode.routing.router import L1_CLASSIFIER_SPEC
 
 PROBE_SPEC = OutputSpec(
     tool_name="report",
@@ -329,6 +330,19 @@ def test_openai_strict_schema_gets_additional_properties_false_everywhere() -> N
     assert schema["properties"]["files"]["items"]["additionalProperties"] is False
     # The caller's spec is module-level shared state; mutating it would leak.
     assert "additionalProperties" not in spec.schema
+
+
+def test_l1_classifier_strict_schema_requires_every_property() -> None:
+    """The OpenAI strict schema contract requires all classifier fields."""
+    schema = oai.to_response_format(L1_CLASSIFIER_SPEC)["json_schema"]["schema"]
+
+    assert set(schema["required"]) == set(schema["properties"])
+    assert L1_CLASSIFIER_SPEC.schema["required"] == [
+        "decision",
+        "confidence",
+        "files",
+        "reasoning",
+    ]
 
 
 def test_both_providers_yield_the_same_structured_payload() -> None:

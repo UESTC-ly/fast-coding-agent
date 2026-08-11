@@ -261,7 +261,7 @@ def _make_run_tools(executor: ToolExecutor, on_event: EventCallback | None = Non
 
 def _route_after_model(state: AgentState) -> str:
     if state["finish_reason"]:
-        return END
+        return str(END)
     last = state["messages"][-1]
     has_real_tools = any(
         isinstance(b, ToolUseContent) and b.name != TOOL_FINISH
@@ -271,7 +271,7 @@ def _route_after_model(state: AgentState) -> str:
 
 
 def _route_after_tools(state: AgentState) -> str:
-    return END if state["finish_reason"] else "call_model"
+    return str(END) if state["finish_reason"] else "call_model"
 
 
 # ---------------------------------------------------------------------------

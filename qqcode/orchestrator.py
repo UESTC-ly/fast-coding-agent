@@ -6,9 +6,10 @@ and wires the three-condition gate for Full Agent.
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,6 +26,7 @@ from qqcode.routing import RoutingDecision, execute_fastpath, route_task
 from qqcode.routing.fastpath import FastPathInput, build_escalation_context
 from qqcode.skills.index import SkillIndex
 from qqcode.tools.builtins import default_registry
+from qqcode.verification.project_checks import VerificationResult, verify_project_candidate
 from qqcode.workspace.worktree import Seed, WorktreeWorkspace
 
 Mode = Literal["auto", "fast", "full"]
@@ -57,6 +59,8 @@ class RunResult:
     # True when the agent produced a valid change that the user declined.
     # Distinct from failure: the work was sound, the person did not want it.
     rejected: bool = False
+    verification_status: str = "not_run"
+    escalated_from_fastpath: bool = False
 
 
 def run_task(
@@ -206,6 +210,8 @@ def run_task(
         fp_result, esc = _try_fastpath(
             task, repo, client, skill_index, (), harness, dry_run, record,
             confirm=confirm, seed=seed, history=history,
+            require_verification=True,
+            on_event=on_event,
             on_candidate=candidate_observer,
             on_checkpoint=checkpoint_observer,
         )
@@ -216,13 +222,20 @@ def run_task(
             success=False, mode_used="fastpath", finish_reason="escalation_blocked",
             changed_files=frozenset(), reasoning="", ledger=ledger,
             error=f"FastPath failed and mode=fast prevents escalation. {esc[:300]}",
+            verification_status="verification_error" if "verification" in esc.lower() else "not_run",
         )
         _finalise_trace(record, blocked, ledger, agent_elapsed(), trace_store)
         return blocked
 
     # auto: route → FastPath → (escalate) Full Agent
     emit(on_event, AgentEvent(kind="status", detail="routing · inspecting request", meta={"phase": "routing"}))
-    routing = route_task(task, skill_index, client, on_event=on_event)
+    routing = route_task(
+        task,
+        skill_index,
+        client,
+        on_event=on_event,
+        repo=repo,
+    )
 
     if record is not None:
         record.route_layer = routing.layer
@@ -245,6 +258,8 @@ def run_task(
             task, repo, client, skill_index, routing.files_hint, harness, dry_run, record,
             confirm=confirm, seed=seed, history=history,
             prefetch_hint=routing.prefetch_hint,
+            require_verification=True,
+            on_event=on_event,
             on_candidate=candidate_observer,
             on_checkpoint=checkpoint_observer,
         )
@@ -252,7 +267,22 @@ def run_task(
             _finalise_trace(record, fp_result, ledger, agent_elapsed(), trace_store)
             return fp_result
     else:
-        emit(on_event, AgentEvent(kind="status", detail="starting Full Agent", meta={"phase": "fullagent"}))
+        verification_route = "verification" in routing.reasoning.lower()
+        emit(
+            on_event,
+            AgentEvent(
+                kind="status",
+                detail=(
+                    "verification unavailable · starting Full Agent"
+                    if verification_route
+                    else "starting Full Agent"
+                ),
+                meta={
+                    "phase": "fullagent",
+                    "verification": "unavailable" if verification_route else "not_required",
+                },
+            ),
+        )
         esc = ""
 
     result = _run_fullagent(
@@ -262,6 +292,10 @@ def run_task(
         history=history, on_event=on_event, on_candidate=candidate_observer,
         on_checkpoint=checkpoint_observer,
     )
+    if esc:
+        result = replace(result, escalated_from_fastpath=True)
+    elif routing.decision is RoutingDecision.FULLAGENT and "verification" in routing.reasoning.lower():
+        result = replace(result, verification_status="verification_unavailable")
     _finalise_trace(record, result, ledger, agent_elapsed(), trace_store)
     return result
 
@@ -314,6 +348,8 @@ def _try_fastpath(
     seed: Seed = "head",
     history: str = "",
     prefetch_hint: tuple[str, ...] = (),
+    require_verification: bool = False,
+    on_event: EventCallback | None = None,
     on_candidate: CandidateCallback | None = None,
     on_checkpoint: CheckpointCallback | None = None,
 ) -> tuple[RunResult | None, str]:
@@ -337,6 +373,60 @@ def _try_fastpath(
             history=history,
         )
         fp = execute_fastpath(inp, workspace, client, harness=harness)
+
+        if fp.success and require_verification:
+            verification = verify_project_candidate(repo, workspace, fp.changed_files)
+            if verification.status not in {"verified", "review_only"}:
+                emit(
+                    on_event,
+                    AgentEvent(
+                        kind="status",
+                        detail=(
+                            "verification failed · escalating to Full Agent"
+                            if verification.status == "failed"
+                            else "verification unavailable · escalating to Full Agent"
+                        ),
+                        meta={"phase": "verification", "status": verification.status},
+                    ),
+                )
+                fp = replace(
+                    fp,
+                    success=False,
+                    final_snapshot=None,
+                    escalation_reason=(
+                        "verification_failed"
+                        if verification.status == "failed"
+                        else verification.status
+                    ),
+                    diagnostic=_verification_diagnostic(verification),
+                )
+            else:
+                emit(
+                    on_event,
+                    AgentEvent(
+                        kind="status",
+                        detail=(
+                            "verified and ready for review"
+                            if verification.status == "verified"
+                            else "review-only change ready for review"
+                        ),
+                        meta={"phase": "verification", "status": verification.status},
+                    ),
+                )
+                fp = replace(fp, verification_status=verification.status)
+        elif fp.success and confirm is not None and fp.changed_files and all(
+            Path(path).suffix.lower() in {".md", ".mdx", ".rst", ".txt", ".adoc"}
+            for path in fp.changed_files
+        ):
+            emit(
+                on_event,
+                AgentEvent(
+                    kind="status",
+                    detail="review-only change ready for review",
+                    meta={"phase": "verification", "status": "review_only"},
+                ),
+            )
+            fp = replace(fp, verification_status="review_only")
 
         if record is not None:
             record.fastpath_success = fp.success
@@ -371,6 +461,7 @@ def _try_fastpath(
                 success=False, mode_used="fastpath", finish_reason="rejected",
                 changed_files=fp.changed_files, reasoning=fp.reasoning,
                 ledger=ledger, dry_run=dry_run, rejected=True,
+                verification_status=fp.verification_status,
             ), ""
 
         if not dry_run:
@@ -379,7 +470,26 @@ def _try_fastpath(
             success=True, mode_used="fastpath", finish_reason="fastpath_ok",
             changed_files=fp.changed_files, reasoning=fp.reasoning,
             ledger=ledger, dry_run=dry_run,
+            verification_status=fp.verification_status,
         ), ""
+
+
+def _verification_diagnostic(result: VerificationResult) -> dict[str, str]:
+    """Render bounded, secret-free check diagnostics for Full Agent context."""
+    diagnostic: dict[str, str] = {"verification_status": result.status}
+    if result.diagnostic:
+        diagnostic["error"] = result.diagnostic[:800]
+    for check in result.checks:
+        argv = re.sub(
+            r"(?i)(api[_ -]?key|token|secret|password|credential)(\s*[:=]\s*)[^\s,;]+",
+            r"\1=<redacted>",
+            " ".join(check.argv),
+        )
+        diagnostic[f"check:{check.name}"] = (
+            f"argv={argv}; exit_code={check.exit_code}; "
+            f"timed_out={check.timed_out}; stdout={check.stdout}; stderr={check.stderr}"
+        )[:3000]
+    return diagnostic
 
 
 def _finalise_trace(

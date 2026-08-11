@@ -733,8 +733,18 @@ def _report_turn(
     cost = f"{work}, {tokens:,} tokens" if work else f"{tokens:,} tokens"
 
     if outcome == "accepted":
+        if result.escalated_from_fastpath:
+            label = "Escalated to Full Agent"
+        elif result.verification_status == "verified":
+            label = "Verified and applied"
+        elif result.verification_status == "review_only":
+            label = "Applied after review"
+        elif result.verification_status == "verification_unavailable":
+            label = "Verification unavailable · Full Agent applied"
+        else:
+            label = "Applied"
         console.print(
-            f"[green]✅ Applied[/green] [dim]({result.mode_used}, "
+            f"[green]✅ {label}[/green] [dim]({result.mode_used}, "
             f"{len(result.changed_files)} file(s))[/dim]"
         )
     elif outcome == "answered":

@@ -1,211 +1,238 @@
-# fast-coding-agent
+# QQCode
 
-**一个把「先快后稳」做进架构的 AI Coding Agent。**
+**一个统一的、仓库感知的 CLI Coding Agent。**
 
-大多数编码任务不需要一个反复读文件、试错、再验证的循环就能解决。fast-coding-agent 用双层执行模型抓住这一点：能一次做完的任务走 **FastPath**（单次调用直接产出完整补丁），做不完的自动升级到 **Full Agent**（ReAct 工具循环）。路由判断错了也不会失败 —— FastPath 主动放弃时任务无损地交给 Full Agent 接管。
+启动 `qqcodecli` 后，聊天、技术问答、代码解释和开发任务都使用同一个输入框。QQCode
+根据请求选择直接回答、调用 Full Agent 工具，或在边界清晰时使用 FastPath。
 
-结果是：调用次数少 25–45%，agent 循环少 57–74%，任务正确率不受影响。
-
-```bash
-qqcode --task "修复 auth 模块的 token 过期判断" --repo ./myproject
-```
-
----
-
-## 为什么快
-
-传统 coding agent 对每个任务都付同一份代价：读文件、想、调工具、验证、再想 —— 哪怕任务只是改一行 `a - b` 为 `a + b`。这套循环解决难题必不可少，但用在简单任务上就是纯粹的浪费。
-
-fast-coding-agent 先花极小成本判断任务属于哪一类：
-
-```
-                    ┌─────────────────────────────┐
-   任务  ─────────▶ │  路由：L0 静态 → L1 分类器   │
-                    │        → L2 硬门控          │
-                    └──────────┬──────────────────┘
-                               │
-             ┌─────────────────┴──────────────────┐
-             ▼                                    ▼
-    ┌────────────────────┐            ┌───────────────────────┐
-    │     FastPath       │            │      Full Agent       │
-    │  单次调用出补丁    │            │   ReAct 工具循环      │
-    │  2 次调用 · 0 循环 │            │   5–8 次调用          │
-    └─────────┬──────────┘            └───────────┬───────────┘
-              │                                    ▲
-              │  主动放弃 / 验收未过               │
-              └────────────── 逃逸 ────────────────┘
-```
-
-关键设计是 **FastPath 有权说「我做不到」**。它不猜、不硬撑：任务需要探索、或一次改不完，它就返回空补丁并说明原因，路由把任务连同这份诊断交给 Full Agent。所以路由激进一点也安全 —— 押错的代价只是多一次廉价调用，不是任务失败。
-
----
-
-## 实测佐证
-
-24 个任务 × 4 个模型 × 2 种模式 = **192 次运行**。同一任务集分别跑「全程 Full Agent」和「智能路由」，逐任务配对对比。
-
-**每个模型上 FastPath 都省下了可观的调用与循环：**
-
-| 模型 | 模型调用节省 | agent loop 节省 | 行为正确率 |
-|---|---|---|---|
-| gpt-5.6-sol | 27.9% | 57.1% | 48/48 |
-| gpt-5.6-terra | 25.4% | 57.0% | 48/48 |
-| gpt-5.6-luna | 39.0% | 69.9% | 42/43 |
-| claude-sonnet-5 | 45.0% | 74.4% | 44/48 |
-
-**隔离到 FastPath 一次做完的任务，节省幅度高度一致：**
-
-| 模型 | 调用节省 | token 节省 |
-|---|---|---|
-| gpt-5.6-sol | 68.5% | 68.4% |
-| gpt-5.6-terra | 65.0% | 73.8% |
-| gpt-5.6-luna | 67.4% | 86.0% |
-| claude-sonnet-5 | 68.5% | — |
-
-四个独立模型、两家 provider、两种 API 协议，调用节省落在 **65–68.5%** 这 3.5 个百分点的区间内。这种收敛不是偶然：它反映的是架构常量 —— Full Agent 完成一个任务要 5–8 次调用，FastPath 恒定 2 次。模型换了，比例不变。
-
-**三条执行路径全部验证通过**（四个模型均如此）：
-
-| 路径 | 结果 |
-|---|---|
-| FastPath 直接完成 | 14–18 / 24 任务 |
-| Full Agent 直接完成 | 全部任务 |
-| FastPath 放弃 → Full Agent 兜底 | 全部逃逸任务最终完成 |
-
-任务集含 8 个 Python 惯用法陷阱（可变默认参数、`if not value` 误判 falsy 值、类属性跨实例共享等），表面合理的改法会被隐藏测试判死 —— 全部通过，说明 agent 在真正理解语义而非模式匹配。
-
-完整数据见 **[docs/EXPERIMENT_FASTPATH_ROUTING.md](docs/EXPERIMENT_FASTPATH_ROUTING.md)**。
-
----
+FastPath 是机会型快速路径，不追求覆盖所有任务。它只处理上下文有限、局部修改、低风险且
+能够用项目现有检查验证的工作；需要探索、运行反馈或多轮修复时，任务会交给 Full Agent。
 
 ## 快速开始
 
+需要 Python 3.11 或更高版本：
+
 ```bash
-# 需要 Python ≥ 3.11
+python -m venv .venv
+source .venv/bin/activate
 pip install -e .
-cp .env.example .env        # 填入你的 API key
 
-qqcode --task "给 parse_config 加上空文件的处理" --repo ./myproject
+qqcodecli
 ```
 
-模式可以手动指定：
+首次启动后使用 `/login` 配置 OpenAI-compatible 或 Anthropic-compatible Provider，再使用
+`/model` 选择模型。欢迎页后的第一个 `›` 就是统一 Agent 输入框。
+
+也可以进行一次性调用：
 
 ```bash
-qqcode --task "..." --repo ./p --mode auto    # 默认：智能路由
-qqcode --task "..." --repo ./p --mode fast    # 只用 FastPath，不升级
-qqcode --task "..." --repo ./p --mode full    # 直接用 Full Agent
+qqcodecli --task "把 src/config.py 的默认超时从 30 改为 45" --repo ./myproject
 ```
 
-作为库嵌入：
+执行模式：
 
-```python
-from qqcode.config import Config
-from qqcode.orchestrator import run_task
-
-result = run_task(
-    "修复 add() 的符号错误",
-    repo=Path("./myproject"),
-    config=Config.from_env(),
-    mode="auto",
-)
-print(result.mode_used, result.turns_used, result.ledger.summary())
+```bash
+qqcodecli --task "..." --repo ./p --mode auto  # 默认：自动路由
+qqcodecli --task "..." --repo ./p --mode fast  # 只尝试 FastPath，不升级
+qqcodecli --task "..." --repo ./p --mode full  # 直接使用 Full Agent
 ```
 
----
+## 两条开发路径
 
-## 安全隔离
+```text
+用户输入
+   |
+   v
+L0 静态规则 -> L1 结构化分类 -> L2 安全门控
+   |                                  |
+   | 边界明确且可验证                 | 需要探索、迭代或风险较高
+   v                                  v
+FastPath                           Full Agent
+一次生成局部补丁                   读取、搜索、修改、运行命令
+   |                                  ^
+   v                                  |
+shadow workspace 中运行项目检查 -----+
+   |
+   v
+用户查看 diff 并确认
+```
 
-所有改动先落在 **shadow workspace**（git worktree 副本）里，三个条件同时满足才原子写回真实仓库：
+FastPath 的补丁生成阶段只有一次模型调用。本地检查由确定性代码执行，不会再调用模型，也不会
+向 FastPath 开放任意工具循环。Automatic 模式通常还包含一次 L1 路由调用。
 
-1. **隐藏验收测试通过** —— 由任务方提供，agent 看不到
-2. **Agent 到达有效完成状态** —— 不是超轮数、不是卡死、不是截断
-3. **Diff ⊆ 预期文件集** —— 改动范围超出声明即拒绝
+## FastPath 适合的日常任务
 
-任何一条不满足，真实仓库一个字节都不会变。
+FastPath 判断的是任务形状，不是编程语言。一个合适的请求通常同时满足：
 
-三道防线在写入前生效：
+- 明确指出目标文件或可以无歧义定位的文件；
+- 修改范围为 1 至 3 个文件；
+- 预期行为、文本或返回值明确；
+- 不需要调查根因、运行命令后再决定下一步或跨模块理解；
+- 源码修改存在适用的项目检查，或者修改仅涉及文档。
 
-| 防线 | 作用 |
+典型场景：
+
+1. **修改常量或默认值**
+   - `把 src/config.py 中 DEFAULT_TIMEOUT 从 30 改为 45。`
+2. **修正明确的判断条件**
+   - `在 parser.py 的 parse_name 中将空字符串也视为无效输入。`
+3. **替换错误提示或界面文案**
+   - `把 cli.py 中的 "Model missing" 改为 "No model selected"。`
+4. **修复已经定位的小 Bug**
+   - `utils/path.py 的 normalize_path 没有处理尾部斜杠，请在该函数中补上。`
+5. **增加简单的输入校验**
+   - `在 settings.py 的 set_timeout 中拒绝负数并抛出 ValueError。`
+6. **在少量已知文件中同步字段**
+   - `在 models.py 添加 enabled 字段，并在 serializer.py 输出该字段。`
+7. **创建内容明确的新文件**
+   - `新建 qqcode/constants.py，定义以下三个状态常量：...`
+8. **调整明确的项目配置**
+   - `在 pyproject.toml 的 Ruff 配置中增加 UP 规则。`
+9. **用户明确要求的测试修改**
+   - `在 tests/test_parser.py 现有参数化测试中增加空字符串用例。`
+10. **文档更新**
+    - `在 docs/cli.md 中把默认超时更新为 45 秒。`
+
+以下请求会直接进入或升级到 Full Agent：
+
+- 开放式重构、根因调查、性能优化；
+- 依赖升级、迁移或跨模块修改；
+- `运行测试，哪里失败就继续修` 一类依赖多轮反馈的任务；
+- 没有明确位置，需要先搜索和理解仓库的 Bug；
+- 没有可靠检查可以验证的源码、配置或脚本修改。
+
+## 安全的局部编辑
+
+FastPath 优先返回结构化局部操作：
+
+| 操作 | 约束 |
 |---|---|
-| `PathGuard` | 路径 allowlist，拦 `..`、symlink、`.git` 逃逸 |
-| `CommandGuard` | 命令 allow/deny 列表，执行时断网 |
-| `WriteQuota` | 文件数 / 行数 / 字节数限额 |
+| `replace_exact` | `old_string` 必须在目标文件中恰好出现一次 |
+| `create_file` | 目标文件必须不存在 |
+| `full_replace` | 只用于新文件或不超过 4,000 字符的小文件 |
 
-FastPath 补丁在写入前还有一道防篡改检查：任何试图写入验收目录的补丁直接拒绝，防止在测试收集阶段执行任意代码。
+单次补丁最多 20 个操作、总写入最多 40 KB。任意操作校验失败时，整个候选都会失败，不会留下
+部分写入。FastPath 不支持删除文件、正则替换、模糊匹配或模型提供 shell patch。
 
-### ⚠️ 验收套件是可执行代码，按代码来信任
+以下目标始终被拒绝：
 
-上表的 `CommandGuard` 管的是 **agent 写出来的命令**。**验收命令不走 `CommandGuard`** —— 这是设计意图，不是疏漏：验收命令由任务方提供，其信任级别等同于运行 QQCode 的人本身。
+- 绝对路径、`..` 路径穿越和工作区外路径；
+- `.git`、`.env*`；
+- `.qqcode/checks.toml`；
+- credential 文件和 `.netrc`；
+- 同一批操作中重复修改同一个文件。
 
-**直接后果：谁能提供验收套件，谁就能在你的机器上执行任意代码。** 验收套件必须像对待任何要运行的代码一样审阅，永远不要接受来自不可信来源的套件。
+模型声明的文件列表不作为最终事实。QQCode 会在 shadow workspace 中重新计算真实 diff，并
+检查改动是否超出路由预期范围。
 
-之所以刻意绕过 `CommandGuard`：验收测试必须对 agent 不可见。走 `Workspace.run_command` 会让它出现在 agent 下一轮看得到的工具日志里，agent 就能反推出测试内容并直接迎合测试，而不是真正解决任务 —— 这恰好是三条件收敛要拦的失败模式。
+## 项目检查
 
-仍然生效的限制：执行时剥离环境变量中的密钥、强制墙钟超时。这两条防的是「可信但有 bug 或会挂死的测试」，防不了恶意测试。
+日常 FastPath 使用项目已有检查验证候选。命令来源优先级：
 
-非空验收套件首次执行时，QQCode 会向 stderr 打印一次信任级别警告。
+1. 项目显式配置 `.qqcode/checks.toml`；
+2. 保守识别 `pyproject.toml` 中已有的 pytest `testpaths`；
+3. 没有可靠检查时，源码候选不能被标记为 verified。
 
----
+显式配置使用结构化 argv，不接受 shell 字符串：
 
-## 成本透明
+```toml
+version = 1
 
-`CostLedger` 是唯一计费入口 —— 路由判断、失败的 FastPath、provider 重试、子代理、升级后的 Full Agent，全部计入同一账本。没有任何绕过计费的出网路径。
-
-```python
-result.ledger.summary()
-# {'calls': 2, 'automatic_total': 1019,
-#  'by_phase': {'routing': 265, 'fastpath': 754, 'fullagent': 0, 'subagent': 0}}
+[[checks]]
+name = "python-tests"
+paths = ["qqcode/**/*.py", "tests/**/*.py"]
+command = ["python", "-m", "pytest", "-q"]
+timeout = 120
 ```
 
-每次运行写一条 trace 到 `.qqcode/trace.db`：路由特征、决策、结果、分阶段成本。可以离线重放整个任务集，对比不同置信度阈值下的成本-质量曲线，不花一分钱 token。
+检查命令直接通过 `Workspace.run_command` 和 `CommandGuard` 执行，不使用 `shell=True`、
+`bash -c`、管道、重定向或命令拼接。执行环境会移除 Provider 密钥；源仓库存在 `.venv`
+时，其解释器会被放到受控 `PATH` 首位。
 
----
+检查结果分为：
+
+| 状态 | 含义 |
+|---|---|
+| `verified` | 所有适用项目检查通过 |
+| `review_only` | 仅文档类低风险修改，未做行为验证 |
+| `failed` | 检查成功启动，但代码未通过 |
+| `verification_error` | 配置错误、超时、命令不存在或被安全规则拒绝 |
+| `verification_unavailable` | 没有可靠检查适用于该源码候选 |
+
+失败诊断会裁剪并脱敏，再交给 Full Agent。Full Agent 从干净基线重新处理，不会继承失败的
+FastPath 候选。
+
+## 完成与隔离语义
+
+所有修改首先发生在临时 Git worktree。FastPath 通过检查后仍会展示真实 diff 并等待用户确认；
+只有确认后才写回真实仓库。检查失败、用户拒绝或进程中断都不会修改真实仓库。
+
+REPL 会明确显示：
+
+- `Verified and applied`：项目检查通过后应用；
+- `Applied after review`：仅文档的 review-only 修改经用户确认后应用；
+- `Escalated to Full Agent`：FastPath 在生成、范围或检查阶段失败；
+- `Verification unavailable · Full Agent applied`：缺少可靠检查，随后由 Full Agent 完成。
+
+## Full Agent
+
+Full Agent 是通用开发 Agent，可以：
+
+- 读取和搜索仓库；
+- 修改多个相关文件；
+- 运行受安全边界约束的命令；
+- 根据工具和测试结果继续迭代；
+- 对闲聊、问答和代码解释直接返回文本。
+
+FastPath 不是 Full Agent 的简化替代品。只要任务需要开放式探索或多轮反馈，选择 Full Agent
+就是预期行为，而不是 FastPath 失败。
+
+## 安全边界
+
+| 边界 | 作用 |
+|---|---|
+| `PathGuard` | 阻止路径穿越、危险路径和 symlink 逃逸 |
+| `CommandGuard` | 拒绝显式网络工具、shell 和高风险命令 |
+| `WriteQuota` | 限制文件数、行数和写入字节 |
+| shadow workspace | 候选通过检查和人工确认前不触碰真实仓库 |
+
+库调用方仍可提供隐藏 `AcceptanceHarness`。该组件执行调用方提供的测试代码，信任级别等同于
+调用方本身；它不应被当作日常项目检查器，也不得接受不可信来源的命令。
+
+## 成本和 Trace
+
+`CostLedger` 统一记录路由、FastPath、Provider 重试、Full Agent 和子代理的调用与 token。
+每次运行会向 `.qqcode/trace.db` 写入路由、结果和分阶段成本，供离线分析使用。
 
 ## 架构
 
-```
+```text
 qqcode/
-├── models/        Provider 适配层（Anthropic / OpenAI）
-├── routing/       L0 静态 → L1 分类器 → L2 门控 + FastPath 执行
-├── agents/        Full Agent（LangGraph ReAct）+ 子代理
-├── workspace/     Shadow workspace（git worktree）
-├── safety/        PathGuard / CommandGuard / WriteQuota
-├── acceptance/    隐藏验收测试注入与清理
-├── memory/        trace 库 + 离线重放 + 项目记忆
-├── tools/         工具注册表与执行器
-└── skills/        任务相关的技能注入
+├── models/        Provider 适配层
+├── routing/       L0/L1/L2 路由与 FastPath
+├── verification/  日常项目检查
+├── agents/        Full Agent 与子代理
+├── workspace/     Shadow workspace
+├── safety/        路径、命令和写入配额
+├── acceptance/    调用方提供的隐藏验收
+├── memory/        Trace、会话和项目记忆
+├── tools/         Full Agent 工具
+└── skills/        任务相关技能
 ```
 
-**Provider 无关**：`ModelClient` 协议抹平两家差异 —— 工具调用格式、结构化输出、prompt caching、usage 口径全部归一化到统一形状。换 provider 不改上层任何代码。
-
-**分层路由**：L0 用静态特征（任务文本、文件数、符号定位、仓库规模）零成本筛掉明显的极端情况；L1 用小模型一次调用给出 `{decision, confidence, files, reasoning}`；L2 是确定性硬门控，用规则否决 L1 的高风险误判。
-
----
+Provider adapter 将 Anthropic 与 OpenAI 的工具调用、结构化输出和 usage 归一到统一协议。
 
 ## 开发
 
 ```bash
 pip install -e ".[dev]"
 
-pytest -q              # 424 tests
-ruff check .
-mypy qqcode
+PATH="$PWD/.venv/bin:$PATH" .venv/bin/python -m pytest -q
+PATH="$PWD/.venv/bin:$PATH" .venv/bin/python -m ruff check qqcode tests
+PATH="$PWD/.venv/bin:$PATH" .venv/bin/python -m mypy qqcode
 ```
 
-复现实验：
-
-```bash
-# 单模型，24 任务 × 2 模式
-python benchmarks/trivial_paths_benchmark.py --model gpt-5.6-luna --effort high
-
-# 四模型矩阵
-python benchmarks/trivial_paths_benchmark.py \
-  --models gpt-5.6-sol,gpt-5.6-terra,gpt-5.6-luna,claude-sonnet-5 --effort high
-```
-
-benchmark 自带 fixture 自检：每个隐藏测试必须在原始代码上失败、在正确修复后通过，否则拒绝运行。
-
----
+测试中的 Provider 全部使用 fake adapter 或 mock，不需要真实 API key。
 
 ## License
 
