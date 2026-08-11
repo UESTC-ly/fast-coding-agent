@@ -40,7 +40,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from benchmarks import suite_lifecycle, task_contract  # noqa: E402
+from benchmarks import sealed_protocol, suite_lifecycle, task_contract  # noqa: E402
 from benchmarks.qqcode_benchmark_audit import (  # noqa: E402
     audit_receipts,
     build_plan,
@@ -385,6 +385,10 @@ class RunRecord:
     # Per-checkpoint metadata: [{seq, label, turn, patch_file, sha256, changed_files,
     # bytes, error, at}, ...]. Empty when no checkpoints were recorded.
     candidate_history: list[dict[str, Any]] = field(default_factory=list)
+    # Sealed protocol audit trail. SHA-256 of the .sealed.json used for this run,
+    # or "" when no seal was active. Lets post-hoc analysis verify that results
+    # were collected under pre-registered gates rather than tuned thresholds.
+    sealed_manifest_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -426,7 +430,11 @@ class FixtureVerification:
 
 
 def _empty_run_record(
-    task: dict[str, Any], mode: str, order: str, cycle: int
+    task: dict[str, Any],
+    mode: str,
+    order: str,
+    cycle: int,
+    sealed_manifest_sha256: str = "",
 ) -> RunRecord:
     """Create a neutral receipt before provisioning or agent work starts."""
     return RunRecord(
@@ -451,6 +459,7 @@ def _empty_run_record(
         duration_ms=0.0,
         behavioral_complete=False,
         acceptance_output="",
+        sealed_manifest_sha256=sealed_manifest_sha256,
     )
 
 
@@ -1297,9 +1306,10 @@ def _run_one(
     provider: str | None = None,
     reasoning_effort: str | None = None,
     max_turns: int = 30,
+    sealed_manifest_sha256: str = "",
 ) -> RunRecord:
     workspace = run_dir / "workspace"
-    base = _empty_run_record(task, mode_label, order, cycle)
+    base = _empty_run_record(task, mode_label, order, cycle, sealed_manifest_sha256)
 
     try:
         # Provision a fresh worktree
@@ -2022,6 +2032,30 @@ def main(argv: list[str] | None = None) -> int:
         print(task_contract.format_violations(violations))
         return 1
 
+    # Sealed protocol guard: verify task content matches pre-registered digest.
+    # A seal locks the tasks before any model calls so results cannot be
+    # cherry-picked by editing tasks post-hoc. Digest mismatch blocks --execute
+    # but allows --verify-fixtures (with warning) since fixture validation is
+    # deterministic and does not spend tokens.
+    manifest_path = Path(args.tasks_file)
+    sealed_path = manifest_path.with_suffix(".sealed.json")
+    sealed_manifest_sha256 = ""
+    if sealed_path.exists():
+        try:
+            sealed = sealed_protocol.load_sealed_manifest(sealed_path)
+            outcome = sealed_protocol.verify_sealed_manifest(manifest_path, sealed)
+            sealed_manifest_sha256 = sealed.suite_sha256
+
+            if outcome.warnings:
+                print(outcome.format_warnings())
+
+            if args.execute and not outcome.is_safe_to_execute():
+                print("\n--execute blocked by sealed protocol violation.")
+                return 1
+        except (json.JSONDecodeError, KeyError) as e:
+            print(f"[SEALED PROTOCOL ERROR] Failed to load {sealed_path}: {e}")
+            return 1
+
     known_task_ids = {task["id"] for task in tasks}
     unknown_exclusions = sorted(set(args.exclude_task) - known_task_ids)
     if unknown_exclusions:
@@ -2184,9 +2218,10 @@ def main(argv: list[str] | None = None) -> int:
                     run_dir=preflight_dir,
                     config=config,
                     execute=False,
+                    sealed_manifest_sha256=sealed_manifest_sha256,
                 )
             except Exception as exc:
-                record = _empty_run_record(task, "automatic", "preflight", 0)
+                record = _empty_run_record(task, "automatic", "preflight", 0, sealed_manifest_sha256)
                 record.error = f"preflight setup failed: {exc}"
                 record.incident_type = (
                     "network" if _is_network_err(str(exc)) else "environment"
@@ -2239,6 +2274,7 @@ def main(argv: list[str] | None = None) -> int:
             provider=args.provider or None,
             reasoning_effort=args.effort or None,
             max_turns=args.max_turns,
+            sealed_manifest_sha256=sealed_manifest_sha256,
         )
         records.append(rec)
 
