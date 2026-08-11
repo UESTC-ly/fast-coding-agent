@@ -11,6 +11,7 @@ from qqcode.models.protocol import (
     Completion,
     CostLedger,
     ModelTier,
+    TextContent,
     ToolUseContent,
     Usage,
 )
@@ -57,7 +58,7 @@ def test_l0_respects_skill_routing_hint_full() -> None:
 
 
 def test_l0_respects_skill_routing_hint_fast() -> None:
-    """L0 honors skill routing hint suggesting FastPath."""
+    """A FAST skill is a candidate hint, not authority to patch a question."""
     skill = Skill(
         name="test",
         description="test skill",
@@ -66,11 +67,10 @@ def test_l0_respects_skill_routing_hint_fast() -> None:
         routing_hint=RoutingHint.FAST,
     )
     index = SkillIndex([skill])
-    result = route_task("do something simple", index, client=None)
+    result = route_task("what does this simple feature do?", index, client=None)
 
-    assert result.decision == RoutingDecision.FASTPATH
-    assert result.confidence == 0.85
-    assert "routing hint suggests FastPath" in result.reasoning
+    assert result.decision == RoutingDecision.FULLAGENT
+    assert result.layer == "fallback"
 
 
 def test_l1_classifier_called_when_l0_insufficient() -> None:
@@ -104,11 +104,29 @@ def test_l1_classifier_called_when_l0_insufficient() -> None:
     call_kwargs = mock_client.invoke.call_args.kwargs
     assert call_kwargs["phase"] == "routing"
     assert call_kwargs["tier"] == ModelTier.FAST
+    system_text = " ".join(
+        block.text
+        for message in call_kwargs["messages"]
+        for block in message.content
+        if isinstance(block, TextContent)
+        and message.role.value == "system"
+    )
+    assert "direct text response" in system_text
 
     # L2 accepted L1 decision
     assert result.decision == RoutingDecision.FASTPATH
     assert result.confidence == 0.9
     assert result.files_hint == ("foo.py",)
+
+
+def test_l1_emits_a_visible_status_while_waiting() -> None:
+    events = []
+    client = _l1_naming(["foo.py"])
+
+    route_task("fix typo in foo.py", SkillIndex(), client=client, on_event=events.append)
+
+    assert [event.kind for event in events] == ["status"]
+    assert events[0].detail == "routing · waiting for L1 classifier"
 
 
 def test_l2_overrides_fastpath_when_too_many_files() -> None:
@@ -171,18 +189,18 @@ def test_l2_overrides_fastpath_when_low_confidence() -> None:
     assert "Low confidence" in result.reasoning
 
 
-def test_fallback_to_fastpath_when_no_client() -> None:
-    """When client is None and L0 cannot decide, default to FastPath."""
+def test_fallback_to_fullagent_when_no_client() -> None:
+    """Unknown requests need the general agent, not the patch-only optimizer."""
     index = SkillIndex()
     result = route_task("simple task without obvious signals", index, client=None)
 
-    assert result.decision == RoutingDecision.FASTPATH
+    assert result.decision == RoutingDecision.FULLAGENT
     assert result.confidence == 0.5
-    assert "L1 unavailable" in result.reasoning
+    assert "general agent" in result.reasoning
 
 
-def test_fallback_to_fastpath_when_l1_fails() -> None:
-    """When L1 model call fails, fallback to FastPath."""
+def test_fallback_to_fullagent_when_l1_fails() -> None:
+    """A classifier failure must not force an unknown request through FastPath."""
     index = SkillIndex()
 
     mock_client = Mock(spec=BilledClient)
@@ -190,9 +208,9 @@ def test_fallback_to_fastpath_when_l1_fails() -> None:
 
     result = route_task("task with L1 error", index, client=mock_client)
 
-    assert result.decision == RoutingDecision.FASTPATH
+    assert result.decision == RoutingDecision.FULLAGENT
     assert result.confidence == 0.5
-    assert "L1 unavailable" in result.reasoning
+    assert "general agent" in result.reasoning
 
 
 @pytest.mark.parametrize("missing", ["decision", "confidence", "files", "reasoning"])
@@ -225,7 +243,7 @@ def test_l1_schema_violation_uses_the_existing_fallback_and_is_counted(
 
     result = route_task("ambiguous maintenance request", SkillIndex(), client=client)
 
-    assert result.decision == RoutingDecision.FASTPATH
+    assert result.decision == RoutingDecision.FULLAGENT
     assert result.layer == "fallback"
     assert ledger.structured_output_errors == 1
 
@@ -243,7 +261,7 @@ def test_l1_schema_violation_uses_the_existing_fallback_and_is_counted(
 
 
 def _fast_skill_index() -> SkillIndex:
-    """A skill whose FAST hint makes L0 decide, so L1 is never consulted."""
+    """A skill whose FAST hint makes L0 propose a candidate for L1 confirmation."""
     return SkillIndex([
         Skill(
             name="test",
@@ -277,12 +295,14 @@ def _l1_naming(files: list[str], decision: str = "fastpath") -> Mock:
     return client
 
 
-def test_l0_fastpath_without_hint_asks_l1_which_files_to_prefetch() -> None:
+def test_l0_fastpath_hint_asks_l1_which_files_to_prefetch() -> None:
     client = _l1_naming(["src/thing.py"])
     result = route_task("do something simple", _fast_skill_index(), client=client)
 
     assert client.invoke.called, "L0 FastPath with no hint must consult L1 for files"
     assert result.prefetch_hint == ("src/thing.py",)
+    assert result.l0_triggered is True
+    assert result.l0_reason == "L0: Skill routing hint suggests FastPath"
 
 
 def test_recovered_files_never_become_the_condition_3_contract() -> None:
@@ -298,28 +318,21 @@ def test_recovered_files_never_become_the_condition_3_contract() -> None:
     assert result.files_hint == (), "recovered names must not become the contract"
 
 
-def test_l0_decision_survives_a_disagreeing_l1() -> None:
-    """L0 already decided; L1 is consulted for filenames, not for a verdict.
-
-    Letting the verdict through would allow a probabilistic layer to silently
-    overturn a deterministic one.
-    """
+def test_l1_can_route_a_fast_skill_match_to_the_general_agent() -> None:
+    """Domain knowledge must not turn an informational request into a patch."""
     client = _l1_naming(["src/thing.py"], decision="fullagent")
     result = route_task("do something simple", _fast_skill_index(), client=client)
 
-    assert result.decision == RoutingDecision.FASTPATH
-    assert result.layer == "l0"
-    assert result.confidence == 0.85
+    assert result.decision == RoutingDecision.FULLAGENT
+    assert result.layer == "l1_l2"
 
 
-def test_no_call_is_spent_when_the_task_already_names_a_file() -> None:
-    """Text extraction gets the name for free and is better evidence than a
-    classifier that never saw the repository."""
-    client = _l1_naming(["wrong.py"])
-    result = route_task("fix divide in calc.py, simple", _fast_skill_index(), client=client)
+def test_named_file_still_needs_l1_to_distinguish_question_from_edit() -> None:
+    client = _l1_naming(["calc.py"], decision="fullagent")
+    result = route_task("explain calc.py, simple", _fast_skill_index(), client=client)
 
-    assert not client.invoke.called, "no call may be spent when the text names a file"
-    assert result.prefetch_hint == ()
+    assert client.invoke.called
+    assert result.decision == RoutingDecision.FULLAGENT
 
 
 def test_no_call_is_spent_when_l0_chose_fullagent() -> None:
@@ -340,12 +353,12 @@ def test_no_call_is_spent_when_l0_chose_fullagent() -> None:
     assert result.decision == RoutingDecision.FULLAGENT
 
 
-def test_l1_failure_leaves_the_l0_decision_intact() -> None:
-    """A dead classifier must cost the run nothing beyond the failed call."""
+def test_l1_failure_on_fast_skill_falls_back_to_general_agent() -> None:
     client = Mock(spec=BilledClient)
     client.invoke.side_effect = RuntimeError("provider down")
 
     result = route_task("do something simple", _fast_skill_index(), client=client)
 
-    assert result.decision == RoutingDecision.FASTPATH
+    assert result.decision == RoutingDecision.FULLAGENT
+    assert result.layer == "fallback"
     assert result.prefetch_hint == ()

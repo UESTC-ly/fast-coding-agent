@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 from qqcode.config import Config, ProviderConfig
+from qqcode.events import EventCallback
 from qqcode.models.anthropic_adapter import AnthropicAdapter
 from qqcode.models.billing import DEFAULT_RETRY, BilledClient, RetryPolicy
 from qqcode.models.openai_adapter import OpenAIAdapter
@@ -36,6 +37,7 @@ def build_anthropic(
     cfg: ProviderConfig,
     *,
     tier_models: dict[ModelTier, str] | None = None,
+    reasoning_effort: str | None = None,
 ) -> AnthropicAdapter:
     """Construct an Anthropic adapter from provider credentials.
 
@@ -44,10 +46,15 @@ def build_anthropic(
     """
     from anthropic import Anthropic
 
-    kwargs: dict[str, Any] = {"api_key": cfg.api_key}
+    # BilledClient owns retries so every HTTP attempt is visible and counted.
+    kwargs: dict[str, Any] = {"api_key": cfg.api_key, "max_retries": 0}
     if cfg.base_url:
         kwargs["base_url"] = cfg.base_url
-    return AnthropicAdapter(Anthropic(**kwargs), tier_models=tier_models)
+    return AnthropicAdapter(
+        Anthropic(**kwargs),
+        tier_models=tier_models,
+        reasoning_effort=reasoning_effort,
+    )
 
 
 def build_openai(
@@ -63,7 +70,8 @@ def build_openai(
     """
     from openai import OpenAI
 
-    kwargs: dict[str, Any] = {"api_key": cfg.api_key}
+    # BilledClient owns retries so every HTTP attempt is visible and counted.
+    kwargs: dict[str, Any] = {"api_key": cfg.api_key, "max_retries": 0}
     if cfg.base_url:
         kwargs["base_url"] = cfg.base_url
     return OpenAIAdapter(
@@ -82,9 +90,8 @@ def build_adapter(
 ) -> ModelClient:
     """Build the adapter for `provider`, defaulting to `config.default_provider`.
 
-    `reasoning_effort` applies to the OpenAI path only; the Anthropic adapter has
-    no equivalent knob wired, so it is not forwarded there rather than being
-    accepted and silently dropped at request time.
+    `reasoning_effort` is translated by each adapter to its provider-specific
+    request shape.
 
     Raises:
         ValueError: The provider is unknown, or its credentials are absent.
@@ -94,7 +101,11 @@ def build_adapter(
     if name == "anthropic":
         if config.anthropic is None:
             raise ValueError("ANTHROPIC_API_KEY is not set")
-        return build_anthropic(config.anthropic, tier_models=tier_models)
+        return build_anthropic(
+            config.anthropic,
+            tier_models=tier_models,
+            reasoning_effort=reasoning_effort,
+        )
 
     if name == "openai":
         if config.openai is None:
@@ -116,6 +127,7 @@ def build_client(
     tier_models: dict[ModelTier, str] | None = None,
     reasoning_effort: str | None = None,
     retry_policy: RetryPolicy = DEFAULT_RETRY,
+    on_event: EventCallback | None = None,
 ) -> tuple[BilledClient, CostLedger]:
     """Build the billed client and the ledger it accumulates into.
 
@@ -130,4 +142,12 @@ def build_client(
         tier_models=tier_models,
         reasoning_effort=reasoning_effort,
     )
-    return BilledClient(adapter, ledger=ledger, retry_policy=retry_policy), ledger
+    return (
+        BilledClient(
+            adapter,
+            ledger=ledger,
+            retry_policy=retry_policy,
+            on_event=on_event,
+        ),
+        ledger,
+    )

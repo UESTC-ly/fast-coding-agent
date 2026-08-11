@@ -15,7 +15,7 @@ from typing import Any, Literal
 from qqcode.acceptance import AcceptanceHarness, all_passed, filter_acceptance_paths, first_failure
 from qqcode.agents.full_agent import FullAgentInput, execute_full_agent
 from qqcode.config import Config
-from qqcode.events import EventCallback
+from qqcode.events import AgentEvent, EventCallback, emit
 from qqcode.memory.trace import TraceRecord, TraceStore
 from qqcode.models.billing import BilledClient
 from qqcode.models.factory import build_client, uniform_tiers
@@ -47,7 +47,7 @@ class RunResult:
 
     success: bool
     mode_used: str        # "fastpath" | "fullagent"
-    finish_reason: str    # "fastpath_ok" | "explicit" | "max_turns" | "budget" | "stuck" | "error"
+    finish_reason: str    # "fastpath_ok" | "direct_response" | "explicit" | failure reasons
     changed_files: frozenset[str]
     reasoning: str
     ledger: CostLedger
@@ -90,9 +90,10 @@ def run_task(
         dry_run: Apply changes in shadow workspace but skip finalize.
         harness: Hidden acceptance tests (task author supplies these).
         provider: Override default provider ("anthropic" | "openai").
-        model: Pin every tier to this model id (useful for benchmarking).
-        reasoning_effort: Pin reasoning effort ("low" | "medium" | "high").
-            OpenAI path only; ignored for Anthropic.
+        model: Pin every tier to this model id. Required when the configuration
+            has no default model; QQCode never selects an unconfigured model.
+        reasoning_effort: Override the configured reasoning effort for this run.
+            Each provider adapter translates it to its own request shape.
         max_turns: Full Agent turn cap.
         trace_store: If provided, one TraceRecord is written per run.
         confirm: Human verdict callback. `None` (the default) means the objective
@@ -146,13 +147,31 @@ def run_task(
 
     # An explicit --model beats the configured default: the flag is the more
     # specific signal, and benchmarking depends on being able to override.
-    effective_model = model or config.default_model
-    tier_models = uniform_tiers(effective_model) if effective_model else None
+    selected_provider = provider or config.default_provider
+    effective_model = model
+    if effective_model is None and selected_provider == config.default_provider:
+        effective_model = config.default_model
+    if effective_model is None:
+        raise ValueError(
+            f"No model is configured for {selected_provider}. "
+            "Use /model in the interactive CLI or pass --model."
+        )
+    effective_effort = reasoning_effort or config.default_reasoning_effort
+    tier_models = uniform_tiers(effective_model)
+    emit(
+        on_event,
+        AgentEvent(
+            kind="status",
+            detail=f"preparing {selected_provider} · {effective_model}",
+            meta={"phase": "setup", "provider": selected_provider, "model": effective_model},
+        ),
+    )
     client, ledger = build_client(
         config,
         provider=provider,
         tier_models=tier_models,
-        reasoning_effort=reasoning_effort,
+        reasoning_effort=effective_effort,
+        on_event=on_event,
     )
     skill_index = SkillIndex.discover(repo)
 
@@ -165,6 +184,7 @@ def run_task(
         record.skills_used = [s.name for s in matched]
 
     if mode == "full":
+        emit(on_event, AgentEvent(kind="status", detail="starting Full Agent", meta={"phase": "fullagent"}))
         if record is not None:
             record.route_layer = "mode_forced"
             record.route_decision = "fullagent"
@@ -179,6 +199,7 @@ def run_task(
         return result
 
     if mode == "fast":
+        emit(on_event, AgentEvent(kind="status", detail="starting FastPath", meta={"phase": "fastpath"}))
         if record is not None:
             record.route_layer = "mode_forced"
             record.route_decision = "fastpath"
@@ -200,13 +221,17 @@ def run_task(
         return blocked
 
     # auto: route → FastPath → (escalate) Full Agent
-    routing = route_task(task, skill_index, client)
+    emit(on_event, AgentEvent(kind="status", detail="routing · inspecting request", meta={"phase": "routing"}))
+    routing = route_task(task, skill_index, client, on_event=on_event)
 
     if record is not None:
         record.route_layer = routing.layer
         record.route_decision = routing.decision
         record.l0_triggered = routing.l0_triggered
-        record.l0_reason = routing.reasoning if routing.l0_triggered else ""
+        record.l0_reason = (
+            routing.l0_reason
+            or (routing.reasoning if routing.l0_triggered else "")
+        )
         record.l1_decision = routing.l1_decision
         record.l1_confidence = routing.l1_confidence
         record.l2_override = routing.l2_override
@@ -215,6 +240,7 @@ def run_task(
         record.prefetch_hint_count = len(routing.prefetch_hint)
 
     if routing.decision == RoutingDecision.FASTPATH:
+        emit(on_event, AgentEvent(kind="status", detail="starting FastPath", meta={"phase": "fastpath"}))
         fp_result, esc = _try_fastpath(
             task, repo, client, skill_index, routing.files_hint, harness, dry_run, record,
             confirm=confirm, seed=seed, history=history,
@@ -226,6 +252,7 @@ def run_task(
             _finalise_trace(record, fp_result, ledger, agent_elapsed(), trace_store)
             return fp_result
     else:
+        emit(on_event, AgentEvent(kind="status", detail="starting Full Agent", meta={"phase": "fullagent"}))
         esc = ""
 
     result = _run_fullagent(
@@ -474,6 +501,20 @@ def _run_fullagent(
                     error=str(fail.diagnostic()) if fail else "acceptance failed",
                     turns_used=fa.turns_used,
                 )
+
+        # A direct answer with no repository changes has nothing to review or
+        # finalize. Hidden acceptance, when supplied, has already run above.
+        if fa.finish_reason == "direct_response" and not changed:
+            return RunResult(
+                success=True,
+                mode_used="fullagent",
+                finish_reason=fa.finish_reason,
+                changed_files=changed,
+                reasoning=fa.reasoning,
+                ledger=ledger,
+                dry_run=dry_run,
+                turns_used=fa.turns_used,
+            )
 
         if not _accepted_by_user(
             confirm,

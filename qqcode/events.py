@@ -26,6 +26,7 @@ from typing import Literal
 # What kind of thing happened. A closed set so renderers can switch on it
 # exhaustively rather than pattern-matching free text.
 EventKind = Literal[
+    "status",         # a non-turn phase is starting or changing state
     "turn_start",     # the model is about to be called
     "assistant_text", # the model said something between tool calls
     "tool_start",     # a tool call is about to run

@@ -151,6 +151,8 @@ def _outcome_phrase(turn: TurnRecord) -> str:
         return "applied to the repository (the change is present in the files now)"
     if turn.outcome == "rejected":
         return "the person declined this change (it was discarded, not in the files)"
+    if turn.outcome == "answered":
+        return "answered directly (no repository change was needed or made)"
     if turn.outcome == "failed":
         return "failed, no change was made"
     return turn.outcome

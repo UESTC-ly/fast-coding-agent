@@ -1,11 +1,9 @@
 """Tests for FastPath's prefetch path resolution.
 
-L0 and the fallback route both send tasks to FastPath with `files_hint=()`,
-because neither identifies *which* files a task touches. FastPath prefetched
-by hint alone, so it prefetched nothing, and its prompt then told the model
-that current file contents were provided. The model could not see the code it
-was asked to change and took the documented exit (an empty patch), costing one
-call before escalating.
+An L0 FAST skill hint can send a confirmed repository edit to FastPath with
+`files_hint=()`, because the classifier's file names are advisory rather than a
+hard diff contract. FastPath once prefetched by the hard hint alone, so it saw no
+code and took the documented empty-patch exit before escalating.
 
 These tests pin the fix: prefetch paths are resolved from the task text against
 the real workspace, and that resolution is kept strictly separate from
@@ -389,14 +387,29 @@ class TestReachableFromRunTask:
 
         class CapturingAdapter:
             def invoke(self, messages: list[object], **kwargs: object) -> Completion:
-                sent.append(
-                    "\n".join(
-                        block.text
-                        for msg in messages  # type: ignore[attr-defined]
-                        for block in msg.content  # type: ignore[attr-defined]
-                        if isinstance(block, TextContent)
-                    )
+                text = "\n".join(
+                    block.text
+                    for msg in messages  # type: ignore[attr-defined]
+                    for block in msg.content  # type: ignore[attr-defined]
+                    if isinstance(block, TextContent)
                 )
+                if "task routing classifier" in text:
+                    return Completion(
+                        content=[ToolUseContent(
+                            id="l1",
+                            name="classify_task",
+                            input={
+                                "decision": "fastpath",
+                                "confidence": 0.9,
+                                "files": ["calc.py"],
+                                "reasoning": "simple repository edit",
+                            },
+                        )],
+                        stop_reason="tool_use",
+                        usage=Usage(input_tokens=10, output_tokens=5),
+                        raw={},
+                    )
+                sent.append(text)
                 return Completion(
                     content=[
                         ToolUseContent(
@@ -422,6 +435,7 @@ class TestReachableFromRunTask:
             anthropic=ProviderConfig(api_key="fake", base_url=None),
             openai=None,
             default_provider="anthropic",
+            default_model="test-model",
         )
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(
@@ -446,11 +460,11 @@ class TestReachableFromRunTask:
         assert "return a / b" in sent
 
     def test_l0_fast_hint_prompt_contains_the_resolved_file(self, repo: Path) -> None:
-        """The exact defect path: L0's FAST skill hint routes with no hint.
+        """A FAST skill hint still passes through L1 before FastPath.
 
         "docstring" matches the built-in python-docstrings skill, whose
-        `routing_hint: fast` fires L0 and sends the task to FastPath with
-        `files_hint=()` — the branch that produced every observed decline.
+        `routing_hint: fast` is only a candidate; L1 confirms the edit and
+        supplies advisory context before FastPath runs.
         """
         sent = self._run(repo, "Add a docstring to divide in calc.py", mode="auto")
 
@@ -526,6 +540,7 @@ class TestAdvisoryHintReachesThePrompt:
             anthropic=ProviderConfig(api_key="fake", base_url=None),
             openai=None,
             default_provider="anthropic",
+            default_model="test-model",
         )
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(

@@ -32,6 +32,8 @@ def test_cli_requires_explicit_provider_and_model() -> None:
         smoke.parse_args([])
     with pytest.raises(SystemExit):
         smoke.parse_args(["--provider", "openai"])
+    with pytest.raises(SystemExit):
+        smoke.parse_args(["--provider", "openai", "--model", "model-x"])
 
     args = smoke.parse_args(
         ["--provider", "openai", "--model", "model-x", "--effort", "high"]

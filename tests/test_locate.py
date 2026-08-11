@@ -349,9 +349,10 @@ class TestLocatorReachesThePromptFromRunTask:
     measured value (60% @3 on the derivable statements) is worth nothing if the
     text never lands in the prompt.
 
-    The shape reproduced here is the one the traces recorded for every observed
-    decline: `route_layer="l0"`, `files_hint=()`, and an L1 that supplies no
-    usable filename -- leaving the locator as the only possible source.
+    The current route first treats the matching skill as an L0 candidate, then
+    asks L1 to confirm that the request is a repository change. The scripted L1
+    supplies no usable filename, leaving the locator as the only possible
+    source of prompt context.
     """
 
     @staticmethod
@@ -412,6 +413,7 @@ class TestLocatorReachesThePromptFromRunTask:
             anthropic=ProviderConfig(api_key="fake", base_url=None),
             openai=None,
             default_provider="anthropic",
+            default_model="test-model",
         )
         with TraceStore(repo / ".qqcode" / "trace.db") as store:
             with pytest.MonkeyPatch.context() as mp:
@@ -437,17 +439,18 @@ class TestLocatorReachesThePromptFromRunTask:
         """The measured decline shape, end to end, with the locator as sole source.
 
         "docstring" fires the built-in python-docstrings skill's
-        `routing_hint: fast`, so L0 decides FastPath with `files_hint=()`. The
-        statement names no path -- `_PATH_TOKEN` needs a known extension, and
-        there is no dotted token here -- and L1 returns no filename, so
-        `prefetch_hint` is empty too. Nothing but the locator can put code in
-        this prompt.
+        `routing_hint: fast`, so L0 proposes FastPath and L1 confirms it with
+        `files_hint=()`. The statement names no path -- `_PATH_TOKEN` needs a
+        known extension, and there is no dotted token here -- so `prefetch_hint`
+        is empty too. Nothing but the locator can put code in this prompt.
         """
         sent, row = self._run(repo, "Add a docstring where a broken repr is handled", [])
 
-        # Prove the route before trusting the prompt: this must be the hintless
-        # L0 entry that the traces show declining 4/4, not some other path.
-        assert row.route_layer == "l0"
+        # Prove the route before trusting the prompt: L1 confirmed FastPath but
+        # supplied no file, so the locator remains the only context source.
+        assert row.route_layer == "l1_l2"
+        assert row.l0_triggered is True
+        assert row.l1_decision == "fastpath"
         assert row.files_hint_count == 0
         assert row.prefetch_hint_count == 0
 
@@ -469,7 +472,9 @@ class TestLocatorReachesThePromptFromRunTask:
             repo, "Add a docstring where a broken repr is handled", ["src/pkg/ghost.py"]
         )
 
-        assert row.route_layer == "l0"
+        assert row.route_layer == "l1_l2"
+        assert row.l0_triggered is True
+        assert row.l1_decision == "fastpath"
         assert "### src/pkg/ghost.py" not in sent, "an unverified guess was inlined"
         assert "### src/pkg/saferepr.py" in sent
         assert "return repr(obj)" in sent

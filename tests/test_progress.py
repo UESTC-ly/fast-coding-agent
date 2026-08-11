@@ -97,6 +97,27 @@ class TestSummary:
 
 
 class TestRendering:
+    def test_status_starts_a_spinner(self, console: Console) -> None:
+        con = _recorder()
+        r = ProgressRenderer(con)
+        r.handle(AgentEvent(kind="status", detail="routing"))
+        assert r._status is not None
+        r.close()
+        assert "routing" in con.export_text()
+
+    def test_error_status_is_visible(self) -> None:
+        con = _recorder()
+        r = ProgressRenderer(con)
+        r.handle(
+            AgentEvent(
+                kind="status",
+                detail="routing unavailable",
+                meta={"level": "error"},
+            )
+        )
+        r.close()
+        assert "routing unavailable" in con.export_text()
+
     def test_tool_end_prints_a_line(self) -> None:
         con = _recorder()
         r = ProgressRenderer(con)
@@ -137,6 +158,20 @@ class TestRendering:
         r.handle(AgentEvent(kind="assistant_text", turn=1, detail=""))
         r.close()
         assert con.export_text().strip() == ""
+
+    def test_final_assistant_text_is_left_for_the_result_renderer(self) -> None:
+        con = _recorder()
+        r = ProgressRenderer(con)
+        r.handle(
+            AgentEvent(
+                kind="assistant_text",
+                turn=1,
+                detail="the final answer",
+                meta={"final": "true"},
+            )
+        )
+        r.close()
+        assert "the final answer" not in con.export_text()
 
     def test_max_turns_finish_is_called_out(self) -> None:
         """The two outcomes a person most needs to see, since both mean the turn
@@ -203,9 +238,8 @@ class TestSpinnerLifecycle:
         assert r._status is None
 
     def test_stuck_exit_leaves_no_live_spinner_after_close(self, console: Console) -> None:
-        """The graph emits `finish` only for max_turns and explicit — neither
-        `stuck` path does — so `close()` is the only thing that retires the
-        spinner started by the last tool_end."""
+        """Tool-error `stuck` emits no finish event, so `close()` is the only
+        thing that retires the spinner started by the last tool_end."""
         r = ProgressRenderer(console)
         r.handle(AgentEvent(kind="turn_start", turn=1))
         r.handle(AgentEvent(kind="tool_end", turn=1, tool="run_command", detail="pytest"))
@@ -221,6 +255,7 @@ class TestEmitIntegration:
         on_event, r = make_progress_renderer(console, max_turns=30)
         for event in (
             AgentEvent(kind="turn_start", turn=1),
+            AgentEvent(kind="status", detail="routing"),
             AgentEvent(kind="assistant_text", turn=1, detail="text"),
             AgentEvent(kind="tool_start", turn=1, tool="grep", detail="pattern"),
             AgentEvent(kind="tool_end", turn=1, tool="grep", detail="pattern"),

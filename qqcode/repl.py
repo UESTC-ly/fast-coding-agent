@@ -17,27 +17,37 @@ untouched.
 
 from __future__ import annotations
 
+import copy
 import subprocess
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from rich.console import Console
 from rich.syntax import Syntax
+from rich.table import Table
+from rich.text import Text
 
 from qqcode.config import Config
 from qqcode.conversation import build_context
+from qqcode.events import AgentEvent
+from qqcode.login import configure_provider
 from qqcode.memory.session import SessionRecord, SessionStore, TurnRecord
 from qqcode.memory.trace import TraceStore
+from qqcode.model_selector import (
+    EFFORT_LEVELS,
+    ModelSelection,
+    select_model,
+)
 from qqcode.orchestrator import Mode, RunResult, run_task
 from qqcode.progress import ProgressRenderer, make_progress_renderer
 from qqcode.review import ChangeReview, ConfirmCallback
+from qqcode.splash import KNOWN_MODELS
 from qqcode.undo import UndoConflictError, UndoSnapshot, apply_undo, plan_undo
 
-# Typed at the prompt to leave the session.
-EXIT_COMMANDS = frozenset({"/exit", "/quit", "exit", "quit"})
-
-# Reverses the most recent applied turn.
-UNDO_COMMANDS = frozenset({"/undo"})
+# All local controls live in one explicit namespace. Bare words such as "quit"
+# remain ordinary user messages and are sent to the model.
+EXIT_COMMANDS = frozenset({"exit", "quit", "q"})
 
 # Diff lines above this count are collapsed in the terminal. The full text stays
 # in the review object; this only bounds what is printed at once.
@@ -108,9 +118,8 @@ def make_confirm(
             progress spinner here, because this callback fires *inside*
             `run_task`: a live spinner would otherwise overwrite the diff the
             person is being asked to approve. It cannot be left to the caller's
-            `finally`, and it cannot rely on the `finish` event either — the
-            graph emits that only for `max_turns` and `explicit`, not for either
-            `stuck` path.
+            `finally`, and it cannot rely on the `finish` event either — tool-error
+            `stuck`, `budget`, and `error` terminal paths still need this backstop.
     """
 
     def confirm(review: ChangeReview) -> bool:
@@ -138,6 +147,12 @@ def make_confirm(
 def _describe(result: RunResult) -> str:
     if result.rejected:
         return "rejected"
+    if (
+        result.success
+        and result.finish_reason == "direct_response"
+        and not result.changed_files
+    ):
+        return "answered"
     return "accepted" if result.success else "failed"
 
 
@@ -151,8 +166,10 @@ def run_repl(
     trace_store: TraceStore | None = None,
     provider: str | None = None,
     model: str | None = None,
+    reasoning_effort: str | None = None,
     session_store: SessionStore | None = None,
     resume: SessionRecord | None = None,
+    show_brand: bool = True,
 ) -> SessionRecord:
     """Run the interactive loop until the user exits. Returns the session log.
 
@@ -164,6 +181,16 @@ def run_repl(
             kept so the undo anchor still points at the original start.
     """
     console = console or Console()
+    active_config = config
+    active_provider = provider or config.default_provider
+    active_model = model
+    if active_model is None and active_provider == config.default_provider:
+        active_model = config.default_model
+    active_effort = (
+        reasoning_effort
+        if reasoning_effort is not None
+        else config.default_reasoning_effort
+    )
 
     # Undo history for this process only. Snapshots hold full file contents, so
     # persisting them would grow sessions.db with the size of the repository;
@@ -189,13 +216,15 @@ def run_repl(
         repo=str(repo.resolve()), base_commit=current_commit(repo)
     )
 
+    if show_brand:
+        _print_welcome(console)
     if resume is not None:
         _print_resume_header(session, console)
     else:
-        console.print(f"[bold]qqcodecli[/bold] — conversational mode  [dim]({repo})[/dim]")
+        console.print(f"[bold]qqcodecli[/bold] — QQCode Agent  [dim]({repo})[/dim]")
         console.print(f"[dim]session {session.short_id}[/dim]")
     console.print(
-        "[dim]Describe a task, /undo to reverse the last one, /exit to leave. "
+        "[dim]Ask a question or describe a task. /help lists local commands. "
         "Ctrl-C cancels the current turn.[/dim]"
     )
 
@@ -218,26 +247,152 @@ def run_repl(
 
         if not task:
             continue
-        if task.lower() in EXIT_COMMANDS:
-            break
-        if task.lower() in UNDO_COMMANDS:
-            _handle_undo(undo_stack, repo, session, console, session_store)
+        if task.startswith("/"):
+            command, argument = _parse_command(task)
+            if command in EXIT_COMMANDS:
+                break
+            if command in {"help", "h", "?"}:
+                _print_help(console)
+                continue
+            if command == "undo":
+                _handle_undo(undo_stack, repo, session, console, session_store)
+                continue
+            if command == "status":
+                _print_status(
+                    console,
+                    repo=repo,
+                    session=session,
+                    provider=active_provider,
+                    model=active_model,
+                    effort=active_effort,
+                )
+                continue
+            if command in {"sessions", "history"}:
+                _print_sessions(console, session_store, repo, current=session.id)
+                continue
+            if command == "resume":
+                resumed = _resume_session(
+                    console,
+                    session_store,
+                    repo,
+                    current=session,
+                    session_id=argument,
+                )
+                if resumed is not None:
+                    session = resumed
+                    undo_stack.clear()
+                    _print_resume_header(session, console)
+                continue
+            if command == "fork":
+                session = _fork_session(console, session, session_store)
+                undo_stack.clear()
+                continue
+            if command == "login":
+                try:
+                    login = configure_provider(console)
+                except KeyboardInterrupt:
+                    console.print("\n[dim]Login cancelled.[/dim]")
+                    continue
+                if login is not None:
+                    provider_changed = active_provider != login.provider
+                    if login.provider == "openai":
+                        active_config = replace(
+                            active_config,
+                            default_provider=login.provider,
+                            openai=login.provider_config,
+                        )
+                    else:
+                        active_config = replace(
+                            active_config,
+                            default_provider=login.provider,
+                            anthropic=login.provider_config,
+                        )
+                    active_provider = login.provider
+                    if provider_changed:
+                        active_model = None
+                        active_effort = None
+                        console.print(
+                            "[yellow]No model is selected for this provider.[/yellow] "
+                            "[dim]Run /model before sending a request.[/dim]"
+                        )
+                continue
+            if command == "model":
+                try:
+                    selection = _choose_model(
+                        console,
+                        active_config,
+                        argument=argument,
+                        provider=active_provider,
+                        model=active_model,
+                        effort=active_effort,
+                    )
+                except KeyboardInterrupt:
+                    console.print("\n[dim]Model selection cancelled.[/dim]")
+                    continue
+                if selection is not None:
+                    active_provider = selection.provider
+                    active_model = selection.model
+                    active_effort = selection.reasoning_effort
+                    _print_model_selection(console, selection)
+                continue
+            if command == "effort":
+                valid_effort, parsed_effort = _parse_effort(argument)
+                if argument and valid_effort:
+                    active_effort = parsed_effort
+                    console.print(
+                        f"[green]Reasoning effort:[/green] {active_effort or 'provider default'}"
+                    )
+                else:
+                    allowed = ", ".join(e or "default" for e in EFFORT_LEVELS)
+                    console.print(f"[yellow]Usage:[/yellow] /effort <{allowed}>")
+                continue
+
+            console.print(
+                f"[yellow]Unknown command:[/yellow] /{command or argument} "
+                "[dim](use /help)[/dim]"
+            )
+            continue
+
+        if getattr(active_config, active_provider, None) is None:
+            console.print(
+                f"[yellow]{active_provider.title()} is not configured.[/yellow] "
+                "[dim]Run /login to add a model provider before sending a request.[/dim]"
+            )
+            continue
+        if active_model is None:
+            console.print(
+                f"[yellow]No model is configured for {active_provider}.[/yellow] "
+                "[dim]Run /model before sending a request.[/dim]"
+            )
             continue
 
         pending.clear()
         on_event, renderer = make_progress_renderer(console, max_turns=max_turns)
         active[:] = [renderer]
+        on_event(
+            AgentEvent(
+                kind="status",
+                detail=f"starting request · {active_provider} / {active_model}",
+                meta={"phase": "setup", "provider": active_provider, "model": active_model},
+            )
+        )
         try:
             result = run_task(
                 task,
                 repo,
-                config,
+                replace(
+                    active_config,
+                    default_provider=active_provider,
+                    default_model=active_model,
+                    default_reasoning_effort=active_effort,
+                ),
                 mode=mode,
                 dry_run=False,
                 max_turns=max_turns,
                 trace_store=trace_store,
-                provider=provider,
-                model=model,
+                provider=active_provider,
+                model=active_model,
+                reasoning_effort=active_effort,
                 confirm=confirm,
                 seed="worktree",      # turn N builds on turn N-1
                 history=build_context(session.turns).text,
@@ -284,6 +439,216 @@ def run_repl(
 
     _report_session(session, console)
     return session
+
+
+def _parse_command(text: str) -> tuple[str, str]:
+    body = text[1:].strip()
+    command, separator, argument = body.partition(" ")
+    return command.lower(), argument.strip() if separator else ""
+
+
+def _print_welcome(console: Console) -> None:
+    cat = Text(" /\\_/\\\n( o.o )\n > ^ <", style="dark_orange")
+    console.print(cat)
+
+
+def _print_help(console: Console) -> None:
+    table = Table.grid(padding=(0, 2))
+    table.add_column(style="cyan", no_wrap=True)
+    table.add_column(style="dim")
+    for command, detail in (
+        ("/login", "configure an OpenAI or Anthropic-compatible provider"),
+        ("/model [model]", "choose model and reasoning effort"),
+        ("/effort <level>", "set effort without changing the model"),
+        ("/status", "show repository, session, model, and effort"),
+        ("/sessions", "list recent sessions"),
+        ("/resume [id]", "switch to a prior session"),
+        ("/fork", "branch this conversation into a new session"),
+        ("/undo", "reverse the latest change applied in this process"),
+        ("/help", "show commands"),
+        ("/quit", "leave QQCode"),
+    ):
+        table.add_row(command, detail)
+    console.print(table)
+
+
+def _print_status(
+    console: Console,
+    *,
+    repo: Path,
+    session: SessionRecord,
+    provider: str,
+    model: str | None,
+    effort: str | None,
+) -> None:
+    table = Table.grid(padding=(0, 2))
+    table.add_column(style="dim")
+    table.add_column()
+    table.add_row("repo", str(repo.resolve()))
+    table.add_row("session", session.short_id)
+    table.add_row("turns", str(len(session.turns)))
+    table.add_row("provider", provider)
+    table.add_row("model", model or "not configured")
+    table.add_row("effort", effort or "provider default")
+    console.print(table)
+
+
+def _print_sessions(
+    console: Console,
+    session_store: SessionStore | None,
+    repo: Path,
+    *,
+    current: str,
+) -> None:
+    if session_store is None:
+        console.print("[yellow]Session persistence is unavailable.[/yellow]")
+        return
+    sessions = [s for s in session_store.recent() if s.repo == str(repo.resolve())]
+    if not sessions:
+        console.print("[dim]No saved sessions.[/dim]")
+        return
+    table = Table(show_header=True, header_style="bold")
+    table.add_column("Session")
+    table.add_column("Turns", justify="right")
+    table.add_column("Updated")
+    for item in sessions:
+        label = f"{item.short_id} *" if item.id == current else item.short_id
+        table.add_row(label, str(len(item.turns)), item.updated_at[:19])
+    console.print(table)
+
+
+def _resume_session(
+    console: Console,
+    session_store: SessionStore | None,
+    repo: Path,
+    *,
+    current: SessionRecord,
+    session_id: str,
+) -> SessionRecord | None:
+    if session_store is None:
+        console.print("[yellow]Session persistence is unavailable.[/yellow]")
+        return None
+
+    try:
+        if session_id:
+            found = session_store.load(session_id)
+        else:
+            found = next(
+                (
+                    item
+                    for item in session_store.recent()
+                    if item.repo == str(repo.resolve()) and item.id != current.id
+                ),
+                None,
+            )
+    except ValueError as exc:
+        console.print(f"[yellow]Cannot resume:[/yellow] {exc}")
+        return None
+
+    if found is None:
+        detail = f" {session_id}" if session_id else ""
+        console.print(f"[yellow]No resumable session{detail}.[/yellow]")
+        return None
+    if found.repo != str(repo.resolve()):
+        console.print("[yellow]That session belongs to a different repository.[/yellow]")
+        return None
+    if found.id == current.id:
+        console.print("[dim]That session is already active.[/dim]")
+        return None
+    session_store.save(current)
+    return found
+
+
+def _fork_session(
+    console: Console,
+    session: SessionRecord,
+    session_store: SessionStore | None,
+) -> SessionRecord:
+    forked = SessionRecord(
+        repo=session.repo,
+        base_commit=session.base_commit,
+        turns=copy.deepcopy(session.turns),
+    )
+    if session_store is not None:
+        session_store.save(session)
+        session_store.save(forked)
+    console.print(
+        f"[green]Forked session[/green] [dim]{session.short_id} → {forked.short_id}[/dim]"
+    )
+    return forked
+
+
+def _choose_model(
+    console: Console,
+    config: Config,
+    *,
+    argument: str,
+    provider: str,
+    model: str | None,
+    effort: str | None,
+) -> ModelSelection | None:
+    if not argument:
+        return select_model(
+            console,
+            config,
+            current_provider=provider,
+            current_model=model,
+            current_effort=effort,
+        )
+
+    requested = argument.strip()
+    if requested.lower() in {"default", "defaults"}:
+        console.print(
+            "[yellow]A model must be selected explicitly.[/yellow] "
+            "[dim]Use /model and choose a model from the list.[/dim]"
+        )
+        return None
+
+    requested_provider = provider
+    requested_model = requested
+    if ":" in requested:
+        prefix, candidate = requested.split(":", 1)
+        if prefix in {"anthropic", "openai"} and candidate:
+            requested_provider, requested_model = prefix, candidate
+    else:
+        for candidate_provider, models in KNOWN_MODELS.items():
+            if requested in models:
+                requested_provider = candidate_provider
+                break
+
+    if getattr(config, requested_provider) is None:
+        console.print(
+            f"[yellow]{requested_provider} is not configured.[/yellow] "
+            "[dim]Add its API key before selecting this model.[/dim]"
+        )
+        return None
+    return ModelSelection(
+        requested_provider,
+        requested_model,
+        effort,
+        persisted=False,
+    )
+
+
+def _parse_effort(value: str) -> tuple[bool, str | None]:
+    normalized = value.strip().lower()
+    if normalized in {"default", "none"}:
+        return True, None
+    if normalized in {effort for effort in EFFORT_LEVELS if effort is not None}:
+        return True, normalized
+    return False, None
+
+
+def _print_model_selection(console: Console, selection: ModelSelection) -> None:
+    scope = "default" if selection.persisted else "this session"
+    console.print(
+        f"[green]Model:[/green] {selection.model} "
+        f"[dim]({selection.provider}; {scope})[/dim]"
+    )
+    console.print(
+        f"[green]Reasoning effort:[/green] "
+        f"{selection.reasoning_effort or 'provider default'}"
+    )
 
 
 def _handle_undo(
@@ -372,6 +737,12 @@ def _report_turn(
             f"[green]✅ Applied[/green] [dim]({result.mode_used}, "
             f"{len(result.changed_files)} file(s))[/dim]"
         )
+    elif outcome == "answered":
+        console.print(
+            "[green]Answered[/green] [dim](no repository changes)[/dim]"
+        )
+        if result.reasoning:
+            console.print(result.reasoning)
     elif outcome == "rejected":
         console.print("[yellow]Discarded. Repository unchanged.[/yellow]")
     else:
@@ -396,8 +767,13 @@ def _print_resume_header(session: SessionRecord, console: Console) -> None:
     if hidden > 0:
         console.print(f"[dim]... {hidden} earlier turn(s) ...[/dim]")
 
-    icons = {"accepted": "[green]✓[/green]", "rejected": "[yellow]✗[/yellow]",
-             "failed": "[red]![/red]", "interrupted": "[dim]~[/dim]"}
+    icons = {
+        "accepted": "[green]✓[/green]",
+        "answered": "[cyan]·[/cyan]",
+        "rejected": "[yellow]✗[/yellow]",
+        "failed": "[red]![/red]",
+        "interrupted": "[dim]~[/dim]",
+    }
     for i, turn in enumerate(session.turns[-RESUME_CONTEXT_TURNS:], start=max(1, hidden + 1)):
         icon = icons.get(turn.outcome, "?")
         console.print(f"  {icon} [dim]{i}.[/dim] {turn.task[:70]}")
@@ -416,5 +792,5 @@ def _report_session(session: SessionRecord, console: Console) -> None:
         f"{session.total_tokens:,} tokens.[/dim]"
     )
     console.print(
-        f"[dim]Resume with:[/dim] qqcodecli --chat --resume {session.short_id}"
+        f"[dim]Resume with:[/dim] qqcodecli --resume {session.short_id}"
     )

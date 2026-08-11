@@ -52,15 +52,19 @@ def route_offline(trace: TraceRecord, thresholds: RoutingThresholds) -> str:
         return FULLAGENT
 
     # L0 no longer fires under new thresholds.
-    # If it fired originally, determine why.
+    # If it fired originally, determine why. A current trace can retain an L0
+    # *candidate* marker while also recording the L1 verdict that confirmed or
+    # overruled it; in that case replay the recorded L1/L2 decision normally.
     if trace.l0_triggered:
         original_was_length = "Task length" in trace.l0_reason
         original_was_keyword = "keyword" in trace.l0_reason.lower()
         if original_was_length and not original_was_keyword:
             # Length no longer triggers, no L1 data recorded → indeterminate
             return INDETERMINATE
-        # Skill hint or other L0 trigger — assume still fires
-        return trace.route_decision
+        # Hard L0 rules remain deterministic. For a skill FAST candidate, the
+        # online path now records L1; fall through to the L2 replay below.
+        if original_was_keyword or not trace.l1_decision:
+            return trace.route_decision
 
     # --- L1 data available (L0 did not fire originally) ---
     if not trace.l1_decision:

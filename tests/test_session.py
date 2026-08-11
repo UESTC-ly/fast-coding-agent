@@ -137,9 +137,10 @@ class TestAccounting:
             TurnRecord(task="a", outcome="accepted", tokens=100),
             TurnRecord(task="b", outcome="rejected", tokens=50),
             TurnRecord(task="c", outcome="accepted", tokens=25),
+            TurnRecord(task="d", outcome="answered", tokens=10),
         ]
         assert rec.accepted_count == 2
-        assert rec.total_tokens == 175
+        assert rec.total_tokens == 185
 
     def test_short_id_is_the_first_uuid_segment(self) -> None:
         rec = SessionRecord(repo="/r", id="abcd1234-5678-90ab-cdef-111111111111")

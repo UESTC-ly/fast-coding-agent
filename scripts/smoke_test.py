@@ -239,7 +239,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         help="Optional atomic JSON receipt path (API keys are never recorded)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.provider == "openai" and args.effort is None:
+        parser.error("--provider openai requires explicit --effort")
+    return args
 
 
 def run_provider(

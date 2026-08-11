@@ -43,6 +43,21 @@ class TextContent:
 
 
 @dataclass(frozen=True)
+class ThinkingContent:
+    """Provider-signed reasoning block that must survive tool continuations."""
+
+    thinking: str
+    signature: str
+
+
+@dataclass(frozen=True)
+class RedactedThinkingContent:
+    """Opaque reasoning block that must be replayed without inspection."""
+
+    data: str
+
+
+@dataclass(frozen=True)
 class ToolUseContent:
     """Tool invocation by the model."""
 
@@ -60,7 +75,9 @@ class ToolResultContent:
     is_error: bool = False
 
 
-ContentBlock = TextContent | ToolUseContent | ToolResultContent
+ContentBlock = (
+    TextContent | ThinkingContent | RedactedThinkingContent | ToolUseContent | ToolResultContent
+)
 
 # Execution phase a provider call is billed against.
 Phase = Literal["routing", "fastpath", "fullagent", "subagent"]

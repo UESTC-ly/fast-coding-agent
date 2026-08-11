@@ -353,6 +353,23 @@ class TestRouteOffline:
         t.route_decision = "fullagent"
         assert route_offline(t, self.defaults) == FULLAGENT
 
+    def test_l0_fast_candidate_replays_recorded_l1_and_l2(self) -> None:
+        """An L0 skill hint is a candidate, not an irreversible decision."""
+        t = _fp_trace(l1_decision="fastpath", l1_confidence=0.72, files_hint_count=1)
+        t.l0_triggered = True
+        t.l0_reason = "L0: Skill routing hint suggests FastPath"
+        t.route_layer = "l1_l2"
+        assert route_offline(t, self.defaults) == FASTPATH
+        assert route_offline(t, RoutingThresholds(confidence=0.80)) == FULLAGENT
+
+    def test_l0_fast_candidate_replays_l1_fullagent_override(self) -> None:
+        t = _fp_trace(l1_decision="fullagent", l1_confidence=0.9)
+        t.l0_triggered = True
+        t.l0_reason = "L0: Skill routing hint suggests FastPath"
+        t.route_layer = "l1_l2"
+        t.route_decision = "fullagent"
+        assert route_offline(t, self.defaults) == FULLAGENT
+
 
 # --- ReplayEngine -------------------------------------------------------------
 

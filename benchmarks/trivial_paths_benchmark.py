@@ -131,9 +131,9 @@ _PROVIDER_FAULT_MARKERS = (
 )
 
 # Some gateways answer a normal request with a refusal in the ASSISTANT CONTENT
-# instead of an HTTP error. It carries no tool call, so the agent loop counts it
-# as an empty turn and terminates `stuck` — indistinguishable from a real agent
-# failure unless we look at the text. Observed on the Anthropic-compatible
+# instead of an HTTP error. It carries no tool call, so the general agent accepts
+# it as a `direct_response` — indistinguishable from a legitimate answer unless
+# the measurement layer inspects the text. Observed on the Anthropic-compatible
 # gateway during this suite's development.
 _INJECTION_MARKERS = (
     "access denied",
@@ -151,9 +151,10 @@ class _InjectionSniffer:
     """Adapter wrapper that flags gateway refusals delivered as normal content.
 
     Detection has to happen at the wire boundary: `RunResult` carries no
-    transcript, so by the time the benchmark sees a `stuck` run the evidence is
-    gone. Wrapping here keeps the workaround in the measurement layer rather
-    than teaching the agent graph about one gateway's quirk.
+    transcript, so by the time the benchmark sees a successful-looking direct
+    response the provider evidence is gone. Wrapping here keeps the workaround
+    in the measurement layer rather than teaching the agent graph about one
+    gateway's quirk.
     """
 
     def __init__(self, inner: Any):
@@ -905,8 +906,9 @@ def _execute(
 
         err = result.error
         # A gateway refusal delivered as plain content leaves `error` empty and
-        # the run looking `stuck`. Without this override it would be scored as an
-        # agent failure, which is exactly the pollution the suite must avoid.
+        # the run looking like a valid direct response. Without this override it
+        # would be scored as an agent result, which is exactly the pollution the
+        # suite must avoid.
         incident = _classify_incident(err)
         if incident is None and any(s.injected for s in sniffers):
             incident = "provider"

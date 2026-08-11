@@ -1,6 +1,7 @@
 """QQCode CLI entry point.
 
 Usage:
+    qqcodecli
     qqcodecli --task "fix the parse_args docstring" --repo .
     qqcodecli --task "..." --mode full --dry-run
     qqcodecli --task "..." --provider openai --model gpt-5.6-luna
@@ -17,7 +18,6 @@ app's default, so the options attach directly to `qqcodecli`.
 from __future__ import annotations
 
 import os
-import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated
@@ -27,20 +27,21 @@ from rich.console import Console
 from rich.table import Table
 
 from qqcode.config import Config
+from qqcode.events import AgentEvent
 from qqcode.memory.replay import CalibrationRow, ReplayEngine
 from qqcode.memory.session import SessionRecord, SessionStore
 from qqcode.memory.trace import TraceStore
 from qqcode.orchestrator import RunResult, run_task
+from qqcode.progress import make_progress_renderer
 
 app = typer.Typer(name="qqcodecli", help="Coding agent with intelligent routing.")
 trace_app = typer.Typer(name="trace", help="Routing trace and calibration commands.")
 app.add_typer(trace_app, name="trace")
 console = Console()
 
-# Captured before anything can load a .env. `Config._load_dotenv` writes into
-# `os.environ`, after which a shell variable and a file value are
-# indistinguishable — and they have different precedence, so the splash panel
-# needs to tell them apart to report an origin honestly.
+# Captured before interactive commands can change the process environment. The
+# splash panel needs the original shell values to distinguish them from project
+# and global configuration files with lower precedence.
 SHELL_ENV: dict[str, str] = dict(os.environ)
 
 
@@ -53,24 +54,37 @@ def run(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Don't write back to repo")] = False,
     provider: Annotated[str, typer.Option("--provider", help="anthropic|openai")] = "",
     model: Annotated[str, typer.Option("--model", help="Pin a specific model id")] = "",
+    effort: Annotated[
+        str,
+        typer.Option("--effort", help="Provider reasoning effort override"),
+    ] = "",
     max_turns: Annotated[int, typer.Option("--max-turns", help="Full Agent turn limit")] = 30,
-    chat: Annotated[bool, typer.Option("--chat", "-c", help="Interactive conversation")] = False,
+    chat: Annotated[
+        bool,
+        typer.Option(
+            "--chat",
+            "-c",
+            help="Deprecated alias; interactive is the default",
+            hidden=True,
+        ),
+    ] = False,
     resume: Annotated[str, typer.Option("--resume", help="Resume a session by id")] = "",
     cont: Annotated[
         bool, typer.Option("--continue", help="Resume the most recent session")
     ] = False,
 ) -> None:
-    """Run a coding task, or use 'qqcode trace' for calibration commands."""
+    """Start the Agent, run one request, or use 'qqcode trace' for calibration."""
     if ctx.invoked_subcommand is not None:
         return  # a trace/other subcommand was invoked; let it run
-    if resume or cont:
-        chat = True  # resuming only means anything in conversational mode
-    if not task and not chat:
-        console.print("[red]Error:[/red] --task is required (or use --chat)")
-        raise typer.Exit(1)
+    interactive = chat or not task or bool(resume) or cont
 
     if mode not in {"auto", "fast", "full"}:
         console.print(f"[red]Error:[/red] --mode must be auto, fast, or full (got {mode!r})")
+        raise typer.Exit(1)
+    if provider and provider not in {"anthropic", "openai"}:
+        console.print(
+            f"[red]Error:[/red] --provider must be anthropic or openai (got {provider!r})"
+        )
         raise typer.Exit(1)
 
     repo = repo.resolve()
@@ -79,26 +93,28 @@ def run(
         raise typer.Exit(1)
 
     config = Config.from_env()
-    if config.anthropic is None and config.openai is None:
-        console.print("[red]Error:[/red] No API key found. Set ANTHROPIC_API_KEY or OPENAI_API_KEY in .env")
+    if not interactive and config.anthropic is None and config.openai is None:
+        console.print(
+            "[red]Error:[/red] No model provider is configured. "
+            "Run qqcodecli and use /login."
+        )
         raise typer.Exit(1)
 
-    if chat:
+    if interactive:
         from qqcode.repl import run_repl
         from qqcode.splash import show_splash
 
-        # Only in conversational mode. A one-shot `--task` run is scriptable, and
-        # a prompt there would block a pipeline waiting for a keystroke.
-        # Explicit --provider/--model win, so the menu is pointless then.
-        if not provider and not model:
-            changed = show_splash(
+        # The startup panel is display-only. The first stdin read belongs to the
+        # Agent; model changes live under the REPL's `/model` command.
+        splash_shown = not provider and not model and not effort
+        if splash_shown:
+            show_splash(
                 console,
                 shell_env=SHELL_ENV,
                 repo=repo,
-                interactive=sys.stdin.isatty(),
+                config=config,
+                mode=mode,
             )
-            if changed is not None:
-                config = changed
 
         store = TraceStore.for_repo(repo)
         sessions = SessionStore.for_repo(repo)
@@ -120,8 +136,10 @@ def run(
                 trace_store=store,
                 provider=provider or None,
                 model=model or None,
+                reasoning_effort=effort or None,
                 session_store=sessions,
                 resume=prior,
+                show_brand=not splash_shown,
             )
         finally:
             sessions.close()
@@ -132,6 +150,14 @@ def run(
     console.print(f"[dim]repo={repo}  mode={mode}  dry_run={dry_run}[/dim]")
     console.print()
 
+    on_event, renderer = make_progress_renderer(console, max_turns=max_turns)
+    on_event(
+        AgentEvent(
+            kind="status",
+            detail=f"starting request · {provider or config.default_provider} / {model or config.default_model}",
+            meta={"phase": "setup"},
+        )
+    )
     try:
         store = TraceStore.for_repo(repo)
         result = run_task(
@@ -142,13 +168,17 @@ def run(
             dry_run=dry_run,
             provider=provider or None,
             model=model or None,
+            reasoning_effort=effort or None,
             max_turns=max_turns,
             trace_store=store,
+            on_event=on_event,
         )
         store.close()
     except Exception as exc:
         console.print(f"[red]Fatal error:[/red] {exc}")
         raise typer.Exit(2) from exc
+    finally:
+        renderer.close()
 
     _display_result(result)
     raise typer.Exit(0 if result.success else 1)
@@ -181,7 +211,17 @@ def _resolve_session(
 
 
 def _display_result(result: RunResult) -> None:
-    if result.success:
+    answered = (
+        result.success
+        and result.finish_reason == "direct_response"
+        and not result.changed_files
+    )
+    if answered:
+        console.print(
+            f"\n[bold green]Answer[/bold green] "
+            f"[dim]({result.mode_used} · no repository changes)[/dim]"
+        )
+    elif result.success:
         icon = "✅" if not result.dry_run else "🔍"
         label = "dry run" if result.dry_run else "committed to repo"
         console.print(f"\n{icon} [bold green]Success[/bold green] ({result.mode_used} · {label})")
@@ -191,7 +231,9 @@ def _display_result(result: RunResult) -> None:
             console.print(f"[dim]{result.error[:300]}[/dim]")
 
     if result.reasoning:
-        console.print(f"\n[bold]Summary:[/bold] {result.reasoning[:400]}")
+        label = "Response" if answered else "Summary"
+        text = result.reasoning if answered else result.reasoning[:400]
+        console.print(f"\n[bold]{label}:[/bold] {text}")
 
     if result.changed_files:
         console.print(f"\n[bold]Changed files ({len(result.changed_files)}):[/bold]")

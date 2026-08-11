@@ -1,50 +1,50 @@
-"""Startup panel and model-configuration menu.
+"""Startup panel and persistent model-configuration helpers.
 
 Two problems this solves, both about *where a setting came from*:
 
-- Typing `--provider openai --model gpt-5.6-sol` on every invocation, or
-  hand-editing a .env, is the only way to pick a model. The menu writes the
-  choice once, to the global config.
+- Model choices made through the REPL's `/model` command can be persisted to
+  the global config without hand-editing an env file.
 - A setting can arrive from four places with different precedence, and the
   wrong one silently wins. Showing the effective value without its origin is
   what makes that confusing, so every line here is labelled with its source.
 
 Precedence, highest first:
 
-1. A shell variable (`export DEFAULT_MODEL=...`). `Config._load_dotenv` only
-   writes keys absent from `os.environ`, so an exported value beats every file.
+1. A shell variable (`export DEFAULT_MODEL=...`), which beats every file.
 2. A project `.env` in the cwd or a parent.
 3. The global `~/.config/qqcode/env`.
-4. The adapters' per-tier defaults, when `DEFAULT_MODEL` is unset.
+4. No model. Execution remains blocked until `/model` selects one.
 
 The menu writes only the global file. Writing the project `.env` would edit a
 file under version control that outranks the global one, so the next run in a
 different directory would silently behave differently.
 
-Origin detection needs `os.environ` as it looked *before* any dotenv load,
-because `_load_dotenv` mutates it — after that, a file value and a shell value
-are indistinguishable. Callers pass that snapshot in; `cli.py` takes it as its
-first action.
+Origin detection uses `os.environ` as it looked when the CLI started so later
+interactive `/login` and `/model` changes do not get mislabeled as shell input.
 """
 
 from __future__ import annotations
 
 import os
+import tempfile
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from qqcode.config import GLOBAL_CONFIG_DIR, GLOBAL_ENV_FILENAME, Config
-from qqcode.models.anthropic_adapter import TIER_MODELS as ANTHROPIC_TIERS
-from qqcode.models.openai_adapter import TIER_MODELS as OPENAI_TIERS
-from qqcode.models.protocol import ModelTier
 
 # Keys the menu is allowed to write. Deliberately excludes API keys: a menu that
 # echoes or rewrites credentials is a way to leak them into a terminal log.
-MANAGED_KEYS = ("DEFAULT_PROVIDER", "DEFAULT_MODEL")
+MANAGED_KEYS = (
+    "DEFAULT_PROVIDER",
+    "DEFAULT_MODEL",
+    "DEFAULT_REASONING_EFFORT",
+)
 
 # Verified against the gateway on 2026-08-09. `gpt-5.6` returns 404 ("当前模型或
 # 商家不支持请求中的能力") and `o1` returned 503 for hours, so neither is offered:
@@ -53,14 +53,6 @@ KNOWN_MODELS: dict[str, tuple[str, ...]] = {
     "anthropic": ("claude-opus-5", "claude-sonnet-5"),
     "openai": ("gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.6-terra"),
 }
-
-TIER_DEFAULTS: dict[str, dict[ModelTier, str]] = {
-    "anthropic": ANTHROPIC_TIERS,
-    "openai": OPENAI_TIERS,
-}
-
-# Typed at the splash prompt to open the menu.
-MENU_KEYS = frozenset({"m", "M"})
 
 _FILE_MODE = 0o600  # the env file sits next to credentials; keep it user-only
 _DIR_MODE = 0o700
@@ -88,9 +80,9 @@ class Setting:
 def parse_env_file(path: Path) -> dict[str, str]:
     """Read `KEY=value` pairs from an env file, or `{}` when it is unreadable.
 
-    Mirrors `Config._load_dotenv`'s parsing so origin detection agrees with what
-    actually got loaded. Duplicated rather than imported because that function
-    writes to `os.environ` as a side effect and returns nothing.
+    Mirrors `Config._read_dotenv`'s parsing so origin detection agrees with the
+    configuration loader. It remains local so a startup panel can treat an
+    unreadable file as absent instead of stopping the CLI.
 
     An unreadable file yields `{}` rather than raising: a splash panel must not
     be the thing that stops the tool from starting.
@@ -144,7 +136,7 @@ def resolve_setting(
     """Resolve `key` to its effective value and origin.
 
     Args:
-        shell_env: `os.environ` as it was before any dotenv load. A key present
+        shell_env: `os.environ` as captured when the CLI started. A key present
             here came from the shell and outranks every file.
         default: Reported when the key is set nowhere, with origin "default".
     """
@@ -171,9 +163,9 @@ def describe_config(
     """Resolve every managed key, keyed by name.
 
     Args:
-        shell_env: Pre-dotenv `os.environ` snapshot. Defaults to the live
-            `os.environ`, which over-reports "shell" once a dotenv has loaded —
-            correct only when called before `Config.from_env()`.
+        shell_env: Startup `os.environ` snapshot. Defaults to the live
+            environment, which is suitable only before interactive commands
+            alter provider or model settings.
     """
     env = dict(os.environ) if shell_env is None else shell_env
     project = find_project_env(cwd)
@@ -223,7 +215,7 @@ def merge_env_text(existing: str, updates: dict[str, str]) -> str:
     if missing:
         if out and out[-1].strip():
             out.append("")
-        out.append("# written by qqcodecli model configuration")
+        out.append("# managed by qqcodecli")
         out.extend(f"{k}={updates[k]}" for k in missing)
 
     return "\n".join(out) + "\n"
@@ -248,12 +240,71 @@ def write_global_env(updates: dict[str, str], *, path: Path | None = None) -> Pa
     if target.is_file():
         try:
             existing = target.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            existing = ""
+        except UnicodeDecodeError as exc:
+            raise OSError(f"configuration file is not valid UTF-8: {target}") from exc
 
-    target.write_text(merge_env_text(existing, updates), encoding="utf-8")
-    os.chmod(target, _FILE_MODE)
+    content = merge_env_text(existing, updates)
+    fd, temporary_name = tempfile.mkstemp(
+        dir=target.parent,
+        prefix=f".{target.name}.",
+        text=True,
+    )
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(fd, _FILE_MODE)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(target)
+        os.chmod(target, _FILE_MODE)
+    except BaseException:
+        # `fdopen` owns the descriptor after it succeeds. Closing an already
+        # closed descriptor is harmlessly avoided by checking it here.
+        with suppress(OSError):
+            os.close(fd)
+        temporary.unlink(missing_ok=True)
+        raise
     return target
+
+
+def _display_origin(origin: str) -> str:
+    if origin in {"default", "shell"}:
+        return "built-in defaults" if origin == "default" else "shell environment"
+    try:
+        relative = Path(origin).expanduser().relative_to(Path.home())
+    except ValueError:
+        return origin
+    return str(Path("~") / relative)
+
+
+def _configuration_origin(settings: dict[str, Setting]) -> str:
+    """Summarize setting provenance without repeating the same path per row."""
+    origins = list(
+        dict.fromkeys(
+            setting.origin
+            for setting in settings.values()
+            if setting.is_set and setting.origin != "default"
+        )
+    )
+    if not origins:
+        return "built-in defaults"
+    if len(origins) == 1:
+        return _display_origin(origins[0])
+    if "shell" in origins:
+        return "mixed (shell and config file)"
+    return "mixed config files"
+
+
+def _configured_providers(config: Config | None) -> str:
+    if config is None:
+        return "not inspected"
+    labels = []
+    for name, label in (("openai", "OpenAI"), ("anthropic", "Anthropic")):
+        ready = getattr(config, name) is not None
+        state = "[green]ready[/green]" if ready else "[dim]not configured[/dim]"
+        labels.append(f"{label} {state}")
+    return "  ".join(labels)
 
 
 def render_panel(
@@ -261,129 +312,69 @@ def render_panel(
     console: Console,
     *,
     repo: Path | None = None,
+    config: Config | None = None,
+    mode: str = "auto",
 ) -> None:
-    """Print the startup panel: effective provider, model, and their origins."""
+    """Print a compact startup dashboard without exposing credentials."""
     provider = settings["DEFAULT_PROVIDER"]
     model = settings["DEFAULT_MODEL"]
+    effort = settings["DEFAULT_REASONING_EFFORT"]
 
-    table = Table.grid(padding=(0, 2))
-    table.add_column(style="dim")
-    table.add_column()
-    table.add_column(style="dim")
+    details = Table.grid(padding=(0, 2))
+    details.add_column(style="dim", no_wrap=True)
+    details.add_column()
 
-    table.add_row("provider", f"[cyan]{provider.value}[/cyan]", f"from {provider.origin}")
+    provider_label = {
+        "openai": "OpenAI-compatible",
+        "anthropic": "Anthropic-compatible",
+    }.get(provider.value, provider.value)
+    details.add_row("provider", f"[cyan]{provider_label}[/cyan]")
 
     if model.is_set:
-        table.add_row("model", f"[cyan]{model.value}[/cyan]", f"from {model.origin}")
-        table.add_row("", "[dim]pins fast/balanced/deep to this one model[/dim]", "")
+        details.add_row("model", f"[cyan]{model.value}[/cyan] [dim](all tiers)[/dim]")
     else:
-        tiers = TIER_DEFAULTS.get(provider.value, {})
-        table.add_row("model", "[dim]per-tier defaults[/dim]", "DEFAULT_MODEL unset")
-        for tier in ModelTier:
-            name = tiers.get(tier, "?")
-            table.add_row("", f"[dim]{tier.value:<9}[/dim] {name}", "")
+        details.add_row(
+            "model",
+            "[yellow]not configured[/yellow] [dim](use /model)[/dim]",
+        )
 
+    details.add_row(
+        "effort",
+        f"[cyan]{effort.value}[/cyan]" if effort.is_set else "[dim]provider default[/dim]",
+    )
+    details.add_row("routing", mode)
     if repo is not None:
-        table.add_row("repo", str(repo), "")
+        details.add_row("repo", str(repo))
+    details.add_row("providers", _configured_providers(config))
+    details.add_row("config", _configuration_origin(settings))
+
+    cat = Text(" /\\_/\\\n( o.o )\n > ^ <", style="dark_orange")
+    layout = Table.grid(padding=(0, 3))
+    layout.add_column(no_wrap=True)
+    layout.add_column()
+    layout.add_row(cat, details)
+    layout.add_row(
+        "",
+        Text("/login credentials   /model model & effort   /help commands", style="dim"),
+    )
 
     console.print()
-    console.print(Panel(table, title="[bold]qqcodecli[/bold]", border_style="cyan", expand=False))
+    console.print(
+        Panel(
+            layout,
+            title="[bold cyan]QQCode Agent[/bold cyan]",
+            border_style="cyan",
+            expand=False,
+            padding=(1, 2),
+        )
+    )
 
-    if provider.origin == "shell" or model.origin == "shell":
+    if any(setting.origin == "shell" for setting in settings.values()):
         console.print(
             "[yellow]Note:[/yellow] [dim]a shell variable is in effect and outranks "
-            "both config files. Menu changes will not take effect in this shell "
-            "until you unset it.[/dim]"
+            "both config files. Values saved by /login or /model will not take "
+            "effect in this shell until you unset the override.[/dim]"
         )
-
-
-def _prompt_choice(
-    console: Console, prompt: str, options: list[tuple[str, str]]
-) -> str | None:
-    """Ask the user to pick one option by number. None means cancelled."""
-    console.print()
-    console.print(f"[bold]{prompt}[/bold]")
-    for i, (label, note) in enumerate(options, start=1):
-        suffix = f" [dim]{note}[/dim]" if note else ""
-        shown = label or "[dim](none)[/dim]"
-        console.print(f"  [cyan]{i}[/cyan]. {shown}{suffix}")
-    console.print("  [dim]enter to cancel[/dim]")
-
-    answer = console.input("[bold cyan]›[/bold cyan] ").strip()
-    if not answer:
-        return None
-    if not answer.isdigit():
-        console.print("[yellow]Not a number. Cancelled.[/yellow]")
-        return None
-    index = int(answer)
-    if not 1 <= index <= len(options):
-        console.print("[yellow]Out of range. Cancelled.[/yellow]")
-        return None
-    return options[index - 1][0]
-
-
-def run_menu(
-    settings: dict[str, Setting],
-    console: Console,
-    *,
-    env_path: Path | None = None,
-) -> dict[str, str] | None:
-    """Ask for a provider and model, write them, and return what was written.
-
-    Returns None when the user cancelled or the write failed, so the caller can
-    skip reloading configuration.
-    """
-    provider = _prompt_choice(
-        console,
-        "Provider",
-        [
-            ("anthropic", "claude-*"),
-            ("openai", "gpt-*"),
-        ],
-    )
-    if provider is None:
-        console.print("[dim]Unchanged.[/dim]")
-        return None
-
-    tiers = TIER_DEFAULTS.get(provider, {})
-    tier_note = " / ".join(f"{t.value}={tiers.get(t, '?')}" for t in ModelTier)
-    model_options: list[tuple[str, str]] = [
-        (name, "pins all three tiers") for name in KNOWN_MODELS.get(provider, ())
-    ]
-    model_options.append(("", f"per-tier defaults: {tier_note}"))
-
-    model = _prompt_choice(console, f"Model for {provider}", model_options)
-    if model is None:
-        console.print("[dim]Unchanged.[/dim]")
-        return None
-
-    updates = {"DEFAULT_PROVIDER": provider, "DEFAULT_MODEL": model}
-
-    try:
-        written_to = write_global_env(updates, path=env_path)
-    except OSError as exc:
-        console.print(f"[red]Could not save:[/red] {type(exc).__name__}: {exc}")
-        return None
-
-    # Applied to this process too, so the choice takes effect now rather than on
-    # the next launch. `_load_dotenv` would not overwrite an existing key.
-    for key, value in updates.items():
-        if value:
-            os.environ[key] = value
-        else:
-            os.environ.pop(key, None)
-
-    console.print()
-    console.print(f"[green]Saved[/green] [dim]{written_to}[/dim]")
-    shown = model or "per-tier defaults"
-    console.print(f"[dim]provider={provider}  model={shown}[/dim]")
-    if model:
-        console.print(
-            "[dim]This pins fast, balanced, and deep to the same model. "
-            "Proxied endpoints usually need that, since per-tier names like "
-            f"{tiers.get(ModelTier.BALANCED, 'gpt-5')} often do not resolve there.[/dim]"
-        )
-    return updates
 
 
 def show_splash(
@@ -392,43 +383,30 @@ def show_splash(
     shell_env: dict[str, str] | None = None,
     repo: Path | None = None,
     cwd: Path | None = None,
-    interactive: bool = True,
-    env_path: Path | None = None,
-) -> Config | None:
-    """Show the panel, optionally run the menu, and reload config if it changed.
+    config: Config | None = None,
+    mode: str = "auto",
+) -> None:
+    """Show effective startup configuration without reading from stdin.
 
-    Args:
-        interactive: False skips the prompt entirely, for non-TTY use.
-        env_path: Override the global env file, for tests.
-
-    Returns:
-        A freshly loaded `Config` when the user changed something, else None so
-        the caller keeps the one it already built.
+    The first input after launch belongs to the Agent. Provider credentials and
+    model defaults are changed later through `/login` and `/model`.
     """
     settings = describe_config(shell_env=shell_env, cwd=cwd)
-    render_panel(settings, console, repo=repo)
-
-    if not interactive:
-        return None
-
-    console.print(
-        "[dim]press [/dim][cyan]m[/cyan][dim] to change the model, "
-        "enter to continue[/dim]"
-    )
-    try:
-        answer = console.input("[bold cyan]›[/bold cyan] ").strip()
-    except (EOFError, KeyboardInterrupt):
-        console.print()
-        return None
-
-    if answer not in MENU_KEYS:
-        return None
-
-    updates = run_menu(settings, console, env_path=env_path)
-    if updates is None:
-        return None
-
-    # Re-resolved from the live environment, which `run_menu` just updated, so
-    # the second panel shows what the session will actually use.
-    render_panel(describe_config(shell_env=None, cwd=cwd), console, repo=repo)
-    return Config.from_env()
+    if (
+        config is not None
+        and settings["DEFAULT_PROVIDER"].origin == "default"
+        and config.default_provider != settings["DEFAULT_PROVIDER"].value
+    ):
+        settings["DEFAULT_PROVIDER"] = Setting(
+            "DEFAULT_PROVIDER", config.default_provider, "default"
+        )
+    if config is not None:
+        effective = {
+            "DEFAULT_PROVIDER": config.default_provider,
+            "DEFAULT_MODEL": config.default_model or "",
+            "DEFAULT_REASONING_EFFORT": config.default_reasoning_effort or "",
+        }
+        for key, value in effective.items():
+            if settings[key].value != value:
+                settings[key] = Setting(key, value, "default")
+    render_panel(settings, console, repo=repo, config=config, mode=mode)

@@ -23,6 +23,7 @@ from qqcode.models.protocol import (
     Completion,
     CostLedger,
     Msg,
+    TextContent,
     ToolUseContent,
     Usage,
 )
@@ -88,6 +89,15 @@ def fa_finish(summary: str = "done") -> Completion:
     )
 
 
+def fa_text(text: str = "Here is the answer.") -> Completion:
+    return Completion(
+        content=[TextContent(text=text)],
+        stop_reason="end_turn",
+        usage=Usage(input_tokens=100, output_tokens=30),
+        raw={},
+    )
+
+
 def fa_write_file(path: str = "out.txt") -> Completion:
     return Completion(
         content=[ToolUseContent(id="w1", name="write_file",
@@ -128,7 +138,8 @@ def _run(repo: Path, script: list[Completion], mode: str = "auto",
 
     client, adapter = make_client(script)
     config = Config(anthropic=ProviderConfig(api_key="fake", base_url=None),
-                    openai=None, default_provider="anthropic")
+                    openai=None, default_provider="anthropic",
+                    default_model="test-model")
     with patch("qqcode.orchestrator.build_client",
                return_value=(client, client._ledger)):  # noqa: SLF001
         result = run_task(task=task, repo=repo, config=config,
@@ -365,13 +376,12 @@ class TestRunTaskIntegration:
     def test_trace_records_the_recovered_prefetch_count(
         self, repo: Path, tmp_path: Path
     ) -> None:
-        """The L0 → L1 recovery must be observable in the trace.
+        """The L0 candidate → L1 recovery must be observable in the trace.
 
-        "test task" matches the built-in `pytest-patterns` skill, so L0 decides
-        FASTPATH with no hint, and the text names no file — the exact branch that
-        declined 4/4 times in the measured baseline. Without this assertion the
-        count can be computed and never recorded, which is the defect shape this
-        repo keeps hitting.
+        "test task" matches the built-in `pytest-patterns` skill, so L0 proposes
+        FASTPATH with no hint and L1 names a file. Without this assertion the
+        recovered count can be computed and never recorded, which is the defect
+        shape this repo keeps hitting.
         """
         store = TraceStore.for_repo(tmp_path)
         _run(repo, [l1_classify("fastpath", 0.9), patch_declined()],
@@ -442,7 +452,8 @@ def _run_confirm(
 
     client, _ = make_client(script)
     config = Config(anthropic=ProviderConfig(api_key="fake", base_url=None),
-                    openai=None, default_provider="anthropic")
+                    openai=None, default_provider="anthropic",
+                    default_model="test-model")
     with patch("qqcode.orchestrator.build_client",
                return_value=(client, client._ledger)):  # noqa: SLF001
         return run_task(task=task, repo=repo, config=config, mode=mode,
@@ -518,6 +529,42 @@ class TestConfirmCallback:
         assert result.success
         assert (repo / "out.txt").read_text() == "result\n"
 
+    def test_direct_response_skips_review_and_finalize(self, repo: Path) -> None:
+        asked: list[Any] = []
+        before = (repo / "main.py").read_text()
+
+        with patch("qqcode.orchestrator.WorktreeWorkspace.finalize") as finalize:
+            result = _run_confirm(
+                repo,
+                [fa_text("Hello from QQCode.")],
+                lambda review: asked.append(review) or True,
+                mode="full",
+                task="say hello",
+            )
+
+        assert result.success
+        assert result.finish_reason == "direct_response"
+        assert result.changed_files == frozenset()
+        assert result.reasoning == "Hello from QQCode."
+        assert asked == []
+        finalize.assert_not_called()
+        assert (repo / "main.py").read_text() == before
+
+    def test_text_after_edit_still_reviews_and_finalizes(self, repo: Path) -> None:
+        asked: list[Any] = []
+
+        result = _run_confirm(
+            repo,
+            [fa_write_file("out.txt"), fa_text("Created out.txt.")],
+            lambda review: asked.append(review) or True,
+            mode="full",
+        )
+
+        assert result.success
+        assert result.finish_reason == "direct_response"
+        assert len(asked) == 1
+        assert (repo / "out.txt").read_text() == "result\n"
+
     def test_objective_failure_never_reaches_the_user(self, repo: Path) -> None:
         """A change that fails an objective condition is not offered for review."""
         asked: list[Any] = []
@@ -565,7 +612,8 @@ class TestSeedAcrossTurns:
         )
         client, _ = make_client([completion])
         config = Config(anthropic=ProviderConfig(api_key="fake", base_url=None),
-                        openai=None, default_provider="anthropic")
+                        openai=None, default_provider="anthropic",
+                        default_model="test-model")
         with patch("qqcode.orchestrator.build_client",
                    return_value=(client, client._ledger)):  # noqa: SLF001
             return run_task(task=f"edit {path}", repo=repo, config=config, mode="fast",
@@ -601,13 +649,18 @@ class TestDefaultModelWiring:
     these, dropping the orchestrator's fallback is invisible to the suite.
     """
 
-    def _config(self, default_model: str | None) -> Any:
+    def _config(
+        self,
+        default_model: str | None,
+        default_effort: str | None = None,
+    ) -> Any:
         from qqcode.config import Config, ProviderConfig
         return Config(
             anthropic=ProviderConfig(api_key="fake", base_url=None),
             openai=None,
             default_provider="anthropic",
             default_model=default_model,
+            default_reasoning_effort=default_effort,
         )
 
     def _captured_tiers(self, config: Any, model: str = "") -> Any:
@@ -639,5 +692,99 @@ class TestDefaultModelWiring:
         tiers = self._captured_tiers(self._config("proxy-model-id"), model="pinned-id")
         assert set(tiers.values()) == {"pinned-id"}
 
-    def test_no_default_leaves_adapter_defaults_alone(self) -> None:
-        assert self._captured_tiers(self._config(None)) is None
+    def test_no_configured_model_fails_before_client_creation(self) -> None:
+        from qqcode.orchestrator import run_task
+
+        with (
+            patch("qqcode.orchestrator.build_client") as build,
+            pytest.raises(ValueError, match="No model is configured"),
+        ):
+            run_task(
+                task="t",
+                repo=Path("unused"),
+                config=self._config(None),
+                mode="fast",
+                dry_run=True,
+            )
+        build.assert_not_called()
+
+    def test_provider_override_does_not_reuse_another_provider_model(self) -> None:
+        from qqcode.orchestrator import run_task
+
+        config = self._config("anthropic-model")
+        config = config.__class__(
+            anthropic=config.anthropic,
+            openai=config.anthropic,
+            default_provider="anthropic",
+            default_model=config.default_model,
+        )
+        with (
+            patch("qqcode.orchestrator.build_client") as build,
+            pytest.raises(ValueError, match="No model is configured for openai"),
+        ):
+            run_task(
+                task="t",
+                repo=Path("unused"),
+                config=config,
+                provider="openai",
+                mode="fast",
+                dry_run=True,
+            )
+        build.assert_not_called()
+
+    def _captured_effort(self, config: Any, effort: str | None = None) -> Any:
+        from qqcode.orchestrator import run_task
+
+        client, _ = make_client([patch_ok()])
+        seen: dict[str, Any] = {}
+
+        def fake_build(cfg: Any, **kw: Any) -> Any:
+            seen["reasoning_effort"] = kw.get("reasoning_effort")
+            return client, client._ledger  # noqa: SLF001
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "main.py").write_text("def main(): pass\n")
+            with patch("qqcode.orchestrator.build_client", side_effect=fake_build):
+                run_task(
+                    task="t",
+                    repo=repo,
+                    config=config,
+                    mode="fast",
+                    dry_run=True,
+                    reasoning_effort=effort,
+                )
+        return seen["reasoning_effort"]
+
+    def test_default_reasoning_effort_reaches_the_client(self) -> None:
+        assert self._captured_effort(self._config("proxy-model-id", "high")) == "high"
+
+    def test_explicit_reasoning_effort_overrides_the_default(self) -> None:
+        config = self._config("proxy-model-id", "low")
+        assert self._captured_effort(config, "xhigh") == "xhigh"
+
+    def test_progress_callback_reaches_the_billed_client(self) -> None:
+        from qqcode.orchestrator import run_task
+
+        client, _ = make_client([patch_ok()])
+
+        def callback(_event: Any) -> None:
+            return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "main.py").write_text("def main(): pass\n")
+            with patch(
+                "qqcode.orchestrator.build_client",
+                return_value=(client, client._ledger),  # noqa: SLF001
+            ) as build:
+                run_task(
+                    task="t",
+                    repo=repo,
+                    config=self._config("proxy-model-id"),
+                    mode="fast",
+                    dry_run=True,
+                    on_event=callback,
+                )
+
+        assert build.call_args.kwargs["on_event"] is callback

@@ -22,8 +22,11 @@ from qqcode.models.protocol import (
     ModelTier,
     Msg,
     OutputSpec,
+    RedactedThinkingContent,
     Role,
     TextContent,
+    ThinkingContent,
+    ToolResultContent,
     ToolSpec,
     ToolUseContent,
     Usage,
@@ -43,14 +46,24 @@ def _block_to_api(block: ContentBlock) -> dict[str, Any]:
     """Convert one canonical block to Anthropic wire format."""
     if isinstance(block, TextContent):
         return {"type": "text", "text": block.text}
+    if isinstance(block, ThinkingContent):
+        return {
+            "type": "thinking",
+            "thinking": block.thinking,
+            "signature": block.signature,
+        }
+    if isinstance(block, RedactedThinkingContent):
+        return {"type": "redacted_thinking", "data": block.data}
     if isinstance(block, ToolUseContent):
         return {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
-    return {
-        "type": "tool_result",
-        "tool_use_id": block.tool_use_id,
-        "content": block.content,
-        "is_error": block.is_error,
-    }
+    if isinstance(block, ToolResultContent):
+        return {
+            "type": "tool_result",
+            "tool_use_id": block.tool_use_id,
+            "content": block.content,
+            "is_error": block.is_error,
+        }
+    raise TypeError(f"Unsupported content block: {type(block).__name__}")
 
 
 def to_api_messages(messages: list[Msg]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -102,15 +115,18 @@ def to_api_tools(tools: list[ToolSpec], *, cache_last: bool = True) -> list[dict
 def from_api_content(blocks: list[Any]) -> list[ContentBlock]:
     """Convert an Anthropic response's content blocks to canonical form.
 
-    Thinking blocks are dropped from canonical content: replaying them requires
-    provider-specific ordering rules, and `Completion.raw` retains the original
-    for callers that need to echo them back.
+    Thinking blocks remain non-display content, but their order and signatures
+    are preserved because Anthropic requires them on subsequent tool turns.
     """
     out: list[ContentBlock] = []
     for b in blocks:
         kind = getattr(b, "type", None)
         if kind == "text":
             out.append(TextContent(text=b.text))
+        elif kind == "thinking":
+            out.append(ThinkingContent(thinking=b.thinking, signature=b.signature))
+        elif kind == "redacted_thinking":
+            out.append(RedactedThinkingContent(data=b.data))
         elif kind == "tool_use":
             out.append(ToolUseContent(id=b.id, name=b.name, input=dict(b.input)))
     return out
@@ -133,15 +149,25 @@ def to_usage(raw_usage: Any) -> Usage:
 class AnthropicAdapter:
     """ModelClient implementation over the Anthropic SDK."""
 
-    def __init__(self, client: Any, *, tier_models: dict[ModelTier, str] | None = None):
+    def __init__(
+        self,
+        client: Any,
+        *,
+        tier_models: dict[ModelTier, str] | None = None,
+        reasoning_effort: str | None = None,
+    ):
         """
         Args:
             client: An `anthropic.Anthropic` instance, or any object exposing
                 `messages.create`.
             tier_models: Override the tier-to-model mapping.
+            reasoning_effort: Sent as `output_config.effort` when set. Ordinary
+                turns also use adaptive thinking; forced structured output keeps
+                its existing non-thinking tool-choice path.
         """
         self._client = client
         self._tier_models = dict(tier_models or TIER_MODELS)
+        self._reasoning_effort = reasoning_effort
 
     def model_for(self, tier: ModelTier) -> str:
         return self._tier_models[tier]
@@ -172,14 +198,19 @@ class AnthropicAdapter:
         system, convo = to_api_messages(messages)
         budget = budget or Budget()
 
+        adaptive_thinking = self._reasoning_effort is not None and output_spec is None
         params: dict[str, Any] = {
             "model": self.model_for(tier),
             "messages": convo,
             "max_tokens": budget.max_tokens,
-            "temperature": temperature,
+            "temperature": 1.0 if adaptive_thinking else temperature,
         }
         if system:
             params["system"] = system
+        if self._reasoning_effort is not None:
+            params["output_config"] = {"effort": self._reasoning_effort}
+        if adaptive_thinking:
+            params["thinking"] = {"type": "adaptive"}
 
         if output_spec is not None:
             params["tools"] = to_api_tools(

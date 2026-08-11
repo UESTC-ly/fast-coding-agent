@@ -1,7 +1,53 @@
-# Design: conversational interaction layer
+# Design: unified Agent interaction layer
 
-Status: proposed. Written before implementation, per the handoff's instruction to
-settle "incremental task semantics" and "optional acceptance" before touching code.
+Status: implemented. This document began as the pre-implementation design record;
+historical measurements and rejected alternatives remain below, while this section
+states the current product contract.
+
+`qqcodecli` now opens one Agent REPL. There is no product-level split between a
+chat mode and a task mode: each input reaches the same routing and orchestration
+pipeline. The LLM chooses whether the request needs a direct answer or repository
+tools. `--task` remains a scriptable one-shot transport, and the hidden `--chat`
+option is only a compatibility alias.
+
+| Model output | Agent result |
+|---|---|
+| One or more tool calls | Execute them, return observations, and continue the ReAct loop. |
+| No tool call, non-empty text | End successfully as `direct_response`. |
+| No tool call, no non-empty text | Count one empty response; two consecutive empty responses become `stuck`. |
+
+A direct answer with no file changes bypasses review and finalize because there
+is nothing to apply. If earlier tool calls changed files and the model then ends
+with text, the candidate still goes through the same acceptance, confirmation,
+and finalize gates as an explicit `finish` result. FastPath remains an optional
+patch optimization; it is not the conversational capability boundary.
+
+## Current REPL command contract
+
+The startup dashboard is display-only and never reads stdin. It shows the active
+provider/model/effort, routing mode, repository, configured adapters, and one
+collapsed configuration-origin row. The first prompt after the orange-cat mark
+belongs to the Agent, so a natural-language request cannot be consumed as a
+menu answer. Local controls are reserved under `/`; bare words remain model input.
+
+| Command | Behavior |
+|---|---|
+| `/login` | Selects an OpenAI-compatible or Anthropic-compatible adapter with the arrow keys, accepts a base URL and visible paste-friendly API key, then atomically saves the user-level configuration with mode `0600`. It activates the credential in the current session but does not make a billed connection probe. |
+| `/model [model]` | Arrow-key picker when no argument is supplied. Up/down changes model; left/right changes reasoning effort for either provider. Enter persists the default, `s` changes only this session, Esc cancels. |
+| `/effort <level>` | Changes the active provider's effort without changing the model. OpenAI receives `reasoning_effort`; Anthropic receives `output_config.effort` and uses adaptive thinking for ordinary turns. |
+| `/sessions` / `/resume [id]` | Lists sessions or switches to a stored conversation. No id resumes the most recent other session for the repository. |
+| `/fork` | Copies the current turn history into a new session id. It does not clone the repository working tree. |
+| `/status` / `/undo` / `/help` / `/quit` | Inspect state, reverse the latest in-process applied turn, show help, or exit. |
+
+Model selection is fail-closed. Model and effort pins are scoped to their provider,
+so a higher-precedence Anthropic provider setting cannot inherit a lower-precedence
+OpenAI model. If no model is explicitly selected, both the REPL and `run_task`
+stop before client construction and direct the user to `/model` or `--model`.
+Adapter tier maps are not an automatic product fallback.
+
+Undo snapshots are process-local. Both `/resume` and `/fork` clear the undo stack
+when the active conversation changes, preventing a snapshot from one branch from
+being applied while another branch is active.
 
 ## 0. Corrections to the handoff's premises
 
@@ -67,7 +113,7 @@ run for ad-hoc calibration queries (trace.py:23-53), and `ReplayEngine` scans
 per session, many turns per row). Both are covered by the existing `.qqcode/`
 gitignore rule.
 
-Proposed schema (one row per session):
+Implemented schema (one row per session):
 
 | Field | Type | Note |
 |---|---|---|
@@ -148,10 +194,10 @@ Critically, conditions 1 (valid finish state) and 2 (diff ⊆ expected files) ar
 (harness.py:237-243), so the objective path needs no change at all.
 
 Mechanically this is a new optional `confirm: ConfirmCallback | None` parameter on
-`run_task`. `None` (every existing caller, all 424 tests) = today's behavior
-exactly. The REPL passes a callback that renders the diff and prompts. This keeps
-batch and conversational modes on one code path rather than forking
-`orchestrator.py`.
+`run_task`. `None` (every existing caller, all 424 tests at that design snapshot)
+= the previous one-shot behavior exactly. The REPL passes a callback that renders
+the diff and prompts. Interactive and one-shot entry points therefore stay on one
+code path rather than forking `orchestrator.py`.
 
 ## 4. Interruption and rollback
 
@@ -195,7 +241,7 @@ Remaining limits, stated plainly:
   full file contents, so writing them to `sessions.db` would grow it with the
   size of the repository. A resumed session has nothing to undo and says so.
 
-## 5. Build order
+## 5. Implemented build order
 
 1. Fix §0.2 duplicate dataclasses; fix the 8 mypy / 13 ruff errors. Baseline honest.
 2. `seed=` on `WorktreeWorkspace` + dirty-repo guard (§0.3, §2). Tests for both.
@@ -205,7 +251,7 @@ Remaining limits, stated plainly:
 
 Each step keeps pytest green and does not raise ruff/mypy counts.
 
-## 6. Open defect: L0 routes to FastPath without file hints
+## 6. Resolved defect: L0 FastPath candidates without file hints
 
 Found while auditing routing behaviour after the conversational layer landed.
 **This predates the conversational work** and affects batch mode identically —

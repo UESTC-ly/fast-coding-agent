@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from qqcode.events import AgentEvent, EventCallback, emit
 from qqcode.models.errors import BudgetExhaustedError, ProviderError, StructuredOutputError
 from qqcode.models.protocol import (
     Budget,
@@ -165,6 +166,7 @@ class BilledClient:
         *,
         ledger: CostLedger,
         retry_policy: RetryPolicy = DEFAULT_RETRY,
+        on_event: EventCallback | None = None,
     ):
         """
         Args:
@@ -172,10 +174,12 @@ class BilledClient:
                 object implementing `ModelClient.invoke`).
             ledger: Where usage accumulates across the session.
             retry_policy: Backoff parameters.
+            on_event: Optional observer for visible retry status.
         """
         self._adapter = adapter
         self._ledger = ledger
         self._retry = retry_policy
+        self._on_event = on_event
 
     def invoke(
         self,
@@ -240,7 +244,34 @@ class BilledClient:
                 if not exc.retryable or attempt + 1 >= self._retry.max_attempts:
                     raise
 
-                self._retry.sleep(delays[attempt])
+                delay = delays[attempt]
+                next_attempt = attempt + 2
+                failure = (
+                    f"HTTP {exc.status_code}"
+                    if exc.status_code is not None
+                    else type(exc).__name__
+                )
+                meta = {
+                    "phase": phase,
+                    "level": "error",
+                    "attempt": str(next_attempt),
+                    "max_attempts": str(self._retry.max_attempts),
+                    "delay_seconds": f"{delay:g}",
+                }
+                if exc.status_code is not None:
+                    meta["status_code"] = str(exc.status_code)
+                emit(
+                    self._on_event,
+                    AgentEvent(
+                        kind="status",
+                        detail=(
+                            f"{phase} · provider {failure} · retry "
+                            f"{next_attempt}/{self._retry.max_attempts} in {delay:g}s"
+                        ),
+                        meta=meta,
+                    ),
+                )
+                self._retry.sleep(delay)
                 continue
 
             self._ledger.add(completion.usage, phase, retried=attempt > 0)

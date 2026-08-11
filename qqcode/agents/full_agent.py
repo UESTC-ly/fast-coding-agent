@@ -59,7 +59,7 @@ class FullAgentResult:
     changed_files: frozenset[str]
     reasoning: str
     turns_used: int
-    finish_reason: str  # "explicit" | "max_turns" | "budget" | "stuck" | "error"
+    finish_reason: str  # "direct_response" | "explicit" | "max_turns" | "budget" | "stuck" | "error"
     messages: list[Msg] = field(default_factory=list)
     error: str | None = None
 
@@ -83,7 +83,7 @@ def execute_full_agent(
     initial: AgentState = {
         "messages": [
             Msg(role=Role.SYSTEM, content=[TextContent(text=system)], cache_breakpoint=True),
-            Msg(role=Role.USER, content=[TextContent(text=f"Task: {inp.task}")]),
+            Msg(role=Role.USER, content=[TextContent(text=inp.task)]),
         ],
         "turns_used": 0,
         "max_turns": inp.max_turns,
@@ -103,10 +103,13 @@ def execute_full_agent(
 
 def _build_system_prompt(inp: FullAgentInput) -> str:
     parts = [
-        "You are a Full Agent that solves coding tasks through tool use.",
+        "You are QQCode, a repository-aware CLI agent.",
         "",
-        "Call tools to read code, write changes, and verify they work. "
-        "When the task is complete and verified, call the `finish` tool.",
+        "Choose the response shape that fits the user's request:",
+        "- If no repository inspection or change is needed, answer directly in text. "
+        "A non-empty text response completes the turn successfully.",
+        "- If repository work is needed, call tools to inspect, edit, and verify it. "
+        "When a code change is complete and verified, call the `finish` tool.",
         "",
         "Rules:",
         "- Read before writing. Understand existing conventions before changing them.",
@@ -155,7 +158,7 @@ def _build_result(
         error = summary
         summary = ""
 
-    success = finish_reason == "explicit"
+    success = finish_reason in {"direct_response", "explicit"}
 
     return FullAgentResult(
         success=success,

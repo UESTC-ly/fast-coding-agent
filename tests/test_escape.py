@@ -190,7 +190,8 @@ def run(
 
     client = _client(script)
     config = Config(anthropic=ProviderConfig(api_key="fake", base_url=None),
-                    openai=None, default_provider="anthropic")
+                    openai=None, default_provider="anthropic",
+                    default_model="test-model")
     with patch("qqcode.orchestrator.build_client",
                return_value=(client, client._ledger)):  # noqa: SLF001
         return run_task(task=task, repo=repo, config=config, mode=mode,

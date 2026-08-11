@@ -16,7 +16,9 @@ from typing import Any
 
 import pytest
 
+from qqcode.config import Config, ProviderConfig
 from qqcode.models import anthropic_adapter as anth
+from qqcode.models import factory
 from qqcode.models import openai_adapter as oai
 from qqcode.models.errors import ProviderError, StructuredOutputError
 from qqcode.models.protocol import (
@@ -24,8 +26,10 @@ from qqcode.models.protocol import (
     ModelTier,
     Msg,
     OutputSpec,
+    RedactedThinkingContent,
     Role,
     TextContent,
+    ThinkingContent,
     ToolResultContent,
     ToolSpec,
     ToolUseContent,
@@ -464,15 +468,75 @@ def test_anthropic_caches_the_last_tool_definition() -> None:
     assert tools[-1]["cache_control"] == {"type": "ephemeral"}
 
 
-def test_anthropic_drops_thinking_blocks_from_canonical_content() -> None:
-    """Replaying thinking needs provider-specific ordering; `raw` keeps it."""
+def test_anthropic_preserves_thinking_blocks_for_tool_continuations() -> None:
+    """Claude requires thinking signatures to be replayed before tool results."""
     content = anth.from_api_content(
         [
-            SimpleNamespace(type="thinking", thinking="hmm"),
-            SimpleNamespace(type="text", text="answer"),
+            SimpleNamespace(type="thinking", thinking="hmm", signature="sig-1"),
+            SimpleNamespace(type="redacted_thinking", data="opaque-data"),
+            SimpleNamespace(type="tool_use", id="tu_1", name="get_weather", input={}),
         ]
     )
-    assert content == [TextContent(text="answer")]
+    assert content == [
+        ThinkingContent(thinking="hmm", signature="sig-1"),
+        RedactedThinkingContent(data="opaque-data"),
+        ToolUseContent(id="tu_1", name="get_weather", input={}),
+    ]
+    assert [anth._block_to_api(block) for block in content] == [
+        {"type": "thinking", "thinking": "hmm", "signature": "sig-1"},
+        {"type": "redacted_thinking", "data": "opaque-data"},
+        {"type": "tool_use", "id": "tu_1", "name": "get_weather", "input": {}},
+    ]
+
+
+def test_anthropic_replays_thinking_before_a_tool_result() -> None:
+    client = FakeAnthropicClient(
+        anth_response(
+            [
+                SimpleNamespace(type="thinking", thinking="hmm", signature="sig-1"),
+                SimpleNamespace(type="tool_use", id="tu_1", name="get_weather", input={}),
+            ],
+            stop_reason="tool_use",
+        )
+    )
+    adapter = anth.AnthropicAdapter(client, reasoning_effort="medium")
+    user = Msg(role=Role.USER, content=[TextContent(text="go")])
+    first = adapter.invoke([user], tools=[WEATHER_TOOL])
+    client._response = anth_response([SimpleNamespace(type="text", text="done")])
+
+    adapter.invoke(
+        [
+            user,
+            Msg(role=Role.ASSISTANT, content=first.content),
+            Msg(
+                role=Role.TOOL,
+                content=[ToolResultContent(tool_use_id="tu_1", content="sunny")],
+            ),
+        ],
+        tools=[WEATHER_TOOL],
+    )
+
+    assert client.captured["messages"] == [
+        {"role": "user", "content": [{"type": "text", "text": "go"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "hmm", "signature": "sig-1"},
+                {"type": "tool_use", "id": "tu_1", "name": "get_weather", "input": {}},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "tu_1",
+                    "content": "sunny",
+                    "is_error": False,
+                }
+            ],
+        },
+    ]
 
 
 def test_openai_tool_results_become_their_own_messages() -> None:
@@ -576,6 +640,106 @@ def test_adapters_send_their_provider_specific_token_param() -> None:
         [Msg(role=Role.USER, content=[TextContent(text="go")])], budget=Budget(max_tokens=321)
     )
     assert oc.captured["max_completion_tokens"] == 321
+
+
+def test_anthropic_effort_enables_adaptive_thinking() -> None:
+    client = FakeAnthropicClient(anth_response([SimpleNamespace(type="text", text="hi")]))
+    adapter = anth.AnthropicAdapter(client, reasoning_effort="medium")
+
+    adapter.invoke(
+        [Msg(role=Role.USER, content=[TextContent(text="go")])],
+        tools=[WEATHER_TOOL],
+    )
+
+    assert client.captured["output_config"] == {"effort": "medium"}
+    assert client.captured["thinking"] == {"type": "adaptive"}
+    assert client.captured["temperature"] == 1.0
+
+
+def test_anthropic_effort_keeps_forced_structured_output_compatible() -> None:
+    client = FakeAnthropicClient(
+        anth_response(
+            [SimpleNamespace(type="tool_use", id="tu_1", name="report", input={"value": "x"})],
+            stop_reason="tool_use",
+        )
+    )
+    adapter = anth.AnthropicAdapter(client, reasoning_effort="high")
+
+    adapter.invoke(
+        [Msg(role=Role.USER, content=[TextContent(text="go")])],
+        output_spec=PROBE_SPEC,
+    )
+
+    assert client.captured["output_config"] == {"effort": "high"}
+    assert "thinking" not in client.captured
+    assert client.captured["temperature"] == 0.0
+
+
+def test_anthropic_provider_default_omits_effort_and_thinking() -> None:
+    client = FakeAnthropicClient(anth_response([SimpleNamespace(type="text", text="hi")]))
+
+    anth.AnthropicAdapter(client).invoke([Msg(role=Role.USER, content=[TextContent(text="go")])])
+
+    assert "output_config" not in client.captured
+    assert "thinking" not in client.captured
+
+
+def test_factory_forwards_reasoning_effort_to_anthropic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+    marker = anth.AnthropicAdapter(FakeAnthropicClient())
+
+    def fake_build_anthropic(
+        cfg: ProviderConfig,
+        *,
+        tier_models: dict[ModelTier, str] | None = None,
+        reasoning_effort: str | None = None,
+    ) -> anth.AnthropicAdapter:
+        captured.update(
+            cfg=cfg,
+            tier_models=tier_models,
+            reasoning_effort=reasoning_effort,
+        )
+        return marker
+
+    monkeypatch.setattr(factory, "build_anthropic", fake_build_anthropic)
+    config = Config(
+        anthropic=ProviderConfig(api_key="key"),
+        openai=None,
+        default_provider="anthropic",
+    )
+
+    built = factory.build_adapter(config, reasoning_effort="xhigh")
+
+    assert built is marker
+    assert captured["reasoning_effort"] == "xhigh"
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+def test_factory_disables_sdk_internal_retries(
+    provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BilledClient must own every retry so attempts stay visible and countable."""
+    captured: dict[str, Any] = {}
+
+    class FakeSDKClient:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    config = ProviderConfig(api_key="key", base_url="https://example.test")
+    if provider == "anthropic":
+        import anthropic as sdk
+
+        monkeypatch.setattr(sdk, "Anthropic", FakeSDKClient)
+        factory.build_anthropic(config)
+    else:
+        import openai as sdk
+
+        monkeypatch.setattr(sdk, "OpenAI", FakeSDKClient)
+        factory.build_openai(config)
+
+    assert captured["max_retries"] == 0
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "openai"])

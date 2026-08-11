@@ -54,7 +54,7 @@ class TurnRecord:
     """One completed exchange within a session."""
 
     task: str
-    outcome: str          # "accepted" | "rejected" | "failed" | "interrupted"
+    outcome: str          # "accepted" | "answered" | "rejected" | "failed" | "interrupted"
     mode_used: str = ""
     changed_files: tuple[str, ...] = ()
     tokens: int = 0

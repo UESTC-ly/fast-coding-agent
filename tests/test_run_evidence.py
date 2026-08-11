@@ -305,6 +305,7 @@ class TestCheckpointsFireEndToEnd:
             anthropic=ProviderConfig(api_key="fake", base_url=None),
             openai=None,
             default_provider="anthropic",
+            default_model="test-model",
         )
         seen: list[tuple[str, int, bool]] = []
 
@@ -416,6 +417,7 @@ class TestCheckpointsFireEndToEnd:
             anthropic=ProviderConfig(api_key="fake", base_url=None),
             openai=None,
             default_provider="anthropic",
+            default_model="test-model",
         )
 
         def on_checkpoint(label: str, turn: int, root: Path) -> None:

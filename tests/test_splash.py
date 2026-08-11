@@ -1,4 +1,4 @@
-"""Splash panel and model-configuration menu tests.
+"""Splash panel and persistent model-configuration helper tests.
 
 These never touch the real `~/.config/qqcode`: every test that writes redirects
 `splash.global_env_path` to a tmp_path, or passes `env_path=` explicitly.
@@ -15,7 +15,6 @@ which words the panel prints:
 from __future__ import annotations
 
 import io
-import os
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +22,7 @@ import pytest
 from rich.console import Console
 
 from qqcode import splash
+from qqcode.config import Config, ProviderConfig
 from qqcode.splash import (
     Setting,
     describe_config,
@@ -36,8 +36,8 @@ from qqcode.splash import (
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`run_menu` writes into `os.environ`; leaking that would order-couple tests."""
-    for var in ("DEFAULT_PROVIDER", "DEFAULT_MODEL"):
+    """Model selection writes into `os.environ`; avoid order-coupled tests."""
+    for var in ("DEFAULT_PROVIDER", "DEFAULT_MODEL", "DEFAULT_REASONING_EFFORT"):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -172,9 +172,13 @@ class TestDescribeConfig:
 
         settings = describe_config(shell_env={}, cwd=tmp_path / "nowhere")
 
-        assert set(settings) == {"DEFAULT_PROVIDER", "DEFAULT_MODEL"}
+        assert set(settings) == {
+            "DEFAULT_PROVIDER",
+            "DEFAULT_MODEL",
+            "DEFAULT_REASONING_EFFORT",
+        }
         assert settings["DEFAULT_PROVIDER"].value == "openai"
-        # An unset model is not an error; it means the per-tier defaults apply.
+        # An unset model is rendered as an explicit incomplete configuration.
         assert settings["DEFAULT_MODEL"].value == ""
         assert settings["DEFAULT_MODEL"].origin == "default"
 
@@ -230,8 +234,7 @@ class TestMergeEnvText:
         assert "DEFAULT_MODEL=new" in got
 
     def test_empty_value_is_written_as_bare_key(self) -> None:
-        """Choosing per-tier defaults clears DEFAULT_MODEL, and config.py treats a
-        bare `DEFAULT_MODEL=` as unset."""
+        """Clearing a selection leaves DEFAULT_MODEL explicitly unset."""
         got = merge_env_text("DEFAULT_MODEL=pinned\n", {"DEFAULT_MODEL": ""})
         assert "DEFAULT_MODEL=" in got
         assert "pinned" not in got
@@ -279,6 +282,18 @@ class TestWriteGlobalEnv:
         assert target.read_text().count("DEFAULT_MODEL=") == 1
         assert parse_env_file(target)["DEFAULT_MODEL"] == "gpt-5.6-terra"
 
+    def test_invalid_existing_file_is_preserved_instead_of_overwritten(
+        self, tmp_path: Path
+    ) -> None:
+        target = tmp_path / "env"
+        original = b"\xff\xfeexisting-secret"
+        target.write_bytes(original)
+
+        with pytest.raises(OSError, match="not valid UTF-8"):
+            write_global_env({"OPENAI_API_KEY": "replacement"}, path=target)
+
+        assert target.read_bytes() == original
+
 
 # --------------------------------------------------------------------------
 # panel and menu
@@ -290,15 +305,26 @@ class TestRenderPanel:
         settings = {
             "DEFAULT_PROVIDER": Setting("DEFAULT_PROVIDER", "openai", "shell"),
             "DEFAULT_MODEL": Setting("DEFAULT_MODEL", "gpt-5.6-sol", "shell"),
+            "DEFAULT_REASONING_EFFORT": Setting(
+                "DEFAULT_REASONING_EFFORT", "high", "shell"
+            ),
         }
         render_panel(settings, console, repo=Path("/tmp/repo"))
 
-    def test_renders_tier_defaults_when_model_unset(self, console: Console) -> None:
+    def test_renders_model_not_configured_without_tier_defaults(self) -> None:
+        recorder = Console(record=True, width=120, force_terminal=False)
         settings = {
             "DEFAULT_PROVIDER": Setting("DEFAULT_PROVIDER", "anthropic", "default"),
             "DEFAULT_MODEL": Setting("DEFAULT_MODEL", "", "default"),
+            "DEFAULT_REASONING_EFFORT": Setting(
+                "DEFAULT_REASONING_EFFORT", "", "default"
+            ),
         }
-        render_panel(settings, console)
+        render_panel(settings, recorder)
+
+        output = recorder.export_text()
+        assert "not configured (use /model)" in output
+        assert "claude-haiku" not in output
 
     def test_shell_origin_produces_a_warning(self) -> None:
         """The one case where the panel must say more than the value: a shell
@@ -307,6 +333,9 @@ class TestRenderPanel:
         settings = {
             "DEFAULT_PROVIDER": Setting("DEFAULT_PROVIDER", "openai", "shell"),
             "DEFAULT_MODEL": Setting("DEFAULT_MODEL", "", "default"),
+            "DEFAULT_REASONING_EFFORT": Setting(
+                "DEFAULT_REASONING_EFFORT", "", "default"
+            ),
         }
         render_panel(settings, recorder)
         assert "shell variable" in recorder.export_text()
@@ -318,9 +347,49 @@ class TestRenderPanel:
                 "DEFAULT_PROVIDER", "openai", str(tmp_path / "env")
             ),
             "DEFAULT_MODEL": Setting("DEFAULT_MODEL", "", "default"),
+            "DEFAULT_REASONING_EFFORT": Setting(
+                "DEFAULT_REASONING_EFFORT", "", "default"
+            ),
         }
         render_panel(settings, recorder)
         assert "shell variable" not in recorder.export_text()
+
+    def test_common_config_path_is_rendered_once_with_dashboard_context(
+        self, tmp_path: Path
+    ) -> None:
+        recorder = Console(record=True, width=160, force_terminal=False)
+        source = tmp_path / "env"
+        settings = {
+            "DEFAULT_PROVIDER": Setting("DEFAULT_PROVIDER", "openai", str(source)),
+            "DEFAULT_MODEL": Setting("DEFAULT_MODEL", "gpt-5.6-terra", str(source)),
+            "DEFAULT_REASONING_EFFORT": Setting(
+                "DEFAULT_REASONING_EFFORT", "high", str(source)
+            ),
+        }
+        config = Config(
+            anthropic=None,
+            openai=ProviderConfig(api_key="fake"),
+            default_provider="openai",
+            default_model="gpt-5.6-terra",
+            default_reasoning_effort="high",
+        )
+
+        render_panel(
+            settings,
+            recorder,
+            repo=Path("/tmp/example-repo"),
+            config=config,
+            mode="auto",
+        )
+        output = recorder.export_text()
+
+        assert output.count(str(source)) == 1
+        assert "OpenAI ready" in output
+        assert "Anthropic not configured" in output
+        assert "routing" in output and "auto" in output
+        assert "/login" in output and "/model" in output and "/help" in output
+        assert "o.o" in output
+        assert "fake" not in output
 
 
 class _ScriptedConsole(Console):
@@ -336,80 +405,7 @@ class _ScriptedConsole(Console):
         return self._answers.pop(0) if self._answers else ""
 
 
-def _default_settings() -> dict[str, Setting]:
-    return {
-        "DEFAULT_PROVIDER": Setting("DEFAULT_PROVIDER", "anthropic", "default"),
-        "DEFAULT_MODEL": Setting("DEFAULT_MODEL", "", "default"),
-    }
-
-
-class TestRunMenu:
-    def test_writes_chosen_provider_and_model(self, tmp_path: Path) -> None:
-        target = tmp_path / "env"
-        # option 2 = openai; then option 1 = its first known model
-        con = _ScriptedConsole(["2", "1"])
-
-        updates = splash.run_menu(_default_settings(), con, env_path=target)
-
-        assert updates == {
-            "DEFAULT_PROVIDER": "openai",
-            "DEFAULT_MODEL": splash.KNOWN_MODELS["openai"][0],
-        }
-        assert parse_env_file(target)["DEFAULT_PROVIDER"] == "openai"
-
-    def test_applies_choice_to_os_environ(self, tmp_path: Path) -> None:
-        """Written but not applied would mean the choice takes effect only on the
-        next launch, since `_load_dotenv` will not overwrite an existing key."""
-        con = _ScriptedConsole(["2", "1"])
-        splash.run_menu(_default_settings(), con, env_path=tmp_path / "env")
-        assert os.environ["DEFAULT_PROVIDER"] == "openai"
-        assert os.environ["DEFAULT_MODEL"] == splash.KNOWN_MODELS["openai"][0]
-
-    def test_per_tier_option_clears_default_model(self, tmp_path: Path) -> None:
-        target = tmp_path / "env"
-        os.environ["DEFAULT_MODEL"] = "leftover"
-        last = len(splash.KNOWN_MODELS["openai"]) + 1  # trailing "defaults" option
-        con = _ScriptedConsole(["2", str(last)])
-
-        updates = splash.run_menu(_default_settings(), con, env_path=target)
-
-        assert updates is not None
-        assert updates["DEFAULT_MODEL"] == ""
-        assert "DEFAULT_MODEL" not in os.environ
-
-    def test_blank_at_provider_cancels(self, tmp_path: Path) -> None:
-        target = tmp_path / "env"
-        con = _ScriptedConsole([""])
-        assert splash.run_menu(_default_settings(), con, env_path=target) is None
-        assert not target.exists()
-
-    def test_blank_at_model_cancels_without_writing(self, tmp_path: Path) -> None:
-        target = tmp_path / "env"
-        con = _ScriptedConsole(["2", ""])
-        assert splash.run_menu(_default_settings(), con, env_path=target) is None
-        assert not target.exists()
-
-    def test_non_numeric_answer_cancels(self, tmp_path: Path) -> None:
-        target = tmp_path / "env"
-        con = _ScriptedConsole(["banana"])
-        assert splash.run_menu(_default_settings(), con, env_path=target) is None
-        assert not target.exists()
-
-    def test_out_of_range_answer_cancels(self, tmp_path: Path) -> None:
-        target = tmp_path / "env"
-        con = _ScriptedConsole(["99"])
-        assert splash.run_menu(_default_settings(), con, env_path=target) is None
-        assert not target.exists()
-
-    def test_unwritable_path_reports_and_returns_none(self, tmp_path: Path) -> None:
-        """A menu that silently fails to save is worse than one that errors: the
-        next run looks unchanged for no visible reason."""
-        blocker = tmp_path / "blocker"
-        blocker.write_text("not a directory")
-        con = _ScriptedConsole(["2", "1"])
-
-        assert splash.run_menu(_default_settings(), con, env_path=blocker / "env") is None
-
+class TestKnownModels:
     def test_only_verified_models_are_offered(self) -> None:
         """gpt-5.6 returns 404 and o1 returned 503; offering either would be a
         menu entry that cannot answer."""
@@ -418,67 +414,46 @@ class TestRunMenu:
         assert "o1" not in offered
 
 
-def _show(console: Console, tmp_path: Path, *, interactive: bool) -> object:
+def _show(console: Console, tmp_path: Path) -> None:
     """Call show_splash with test-safe paths."""
     return splash.show_splash(
         console,
         shell_env={},
         cwd=tmp_path / "nowhere",
-        interactive=interactive,
-        env_path=tmp_path / "env",
     )
 
 
 class TestShowSplash:
-    def test_non_interactive_never_prompts(
+    def test_never_prompts(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(splash, "global_env_path", lambda: tmp_path / "absent")
-        con = _ScriptedConsole([])
-        assert _show(con, tmp_path, interactive=False) is None
+        con = _ScriptedConsole(["must remain unread"])
+        assert _show(con, tmp_path) is None
         assert con.prompts == 0
 
-    def test_enter_continues_without_menu(
+    def test_effective_config_hides_an_incompatible_lower_scope_model(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(splash, "global_env_path", lambda: tmp_path / "absent")
-        con = _ScriptedConsole([""])
-        assert _show(con, tmp_path, interactive=True) is None
-        assert con.prompts == 1
-
-    def test_non_m_key_continues_without_menu(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(splash, "global_env_path", lambda: tmp_path / "absent")
-        con = _ScriptedConsole(["x"])
-        assert _show(con, tmp_path, interactive=True) is None
-        assert con.prompts == 1
-
-    def test_m_opens_the_menu_and_reloads_config(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """m, then provider 2, then model 1 — three prompts, and a reloaded Config
-        because something changed."""
-        target = tmp_path / "env"
-        _write(target, "OPENAI_API_KEY=sk-REDACTED\n")
-        monkeypatch.setattr(splash, "global_env_path", lambda: target)
-        con = _ScriptedConsole(["m", "2", "1"])
-
-        got = splash.show_splash(
-            con,
-            shell_env={},
-            cwd=tmp_path / "nowhere",
-            interactive=True,
-            env_path=target,
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / ".env").write_text("DEFAULT_PROVIDER=anthropic\n")
+        global_env = tmp_path / "global" / "env"
+        global_env.parent.mkdir()
+        global_env.write_text(
+            "DEFAULT_PROVIDER=openai\nDEFAULT_MODEL=global-openai-model\n"
+        )
+        monkeypatch.setattr(splash, "global_env_path", lambda: global_env)
+        recorder = Console(record=True, width=120, force_terminal=False)
+        config = Config(
+            anthropic=ProviderConfig(api_key="a"),
+            openai=ProviderConfig(api_key="o"),
+            default_provider="anthropic",
+            default_model=None,
         )
 
-        assert con.prompts == 3
-        assert got is not None
-        assert got.default_provider == "openai"
+        splash.show_splash(recorder, shell_env={}, cwd=project, config=config)
 
-    def test_cancelled_menu_returns_none(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(splash, "global_env_path", lambda: tmp_path / "absent")
-        con = _ScriptedConsole(["m", ""])
-        assert _show(con, tmp_path, interactive=True) is None
+        output = recorder.export_text()
+        assert "not configured (use /model)" in output
+        assert "global-openai-model" not in output

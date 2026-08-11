@@ -6,16 +6,14 @@ the gap between issuing a model call and its first tool result was blank, for as
 long as the model took to think. On a slow provider that is tens of seconds of
 apparently frozen terminal.
 
-What is added is bounded by what the graph already emits (`turn_start`,
-`assistant_text`, `tool_start`, `tool_end`, `finish`). Nothing in
-`qqcode/agents/` changes:
+The renderer receives phase status from the orchestrator/router and loop events
+from the graph (`turn_start`, `assistant_text`, `tool_start`, `tool_end`, `finish`):
 
 - `turn_start` shows the turn number against its limit, so a run heading for the
   ceiling is visible while it happens rather than after it fails.
 - A spinner covers the model call and stops at the first sign of activity.
-- `finish` names the reason the loop ended. `max_turns` and `stuck` are the two
-  outcomes a person most wants to see immediately, since both mean the turn is
-  about to be reported as a failure.
+- `finish` names the reason the loop ended. `direct_response` is a normal answer;
+  `max_turns` and `stuck` are highlighted because they report a failure.
 
 Token counts are deliberately absent: no event carries usage, and the ledger is
 only readable once `run_task` returns, which is where the REPL already reports
@@ -125,6 +123,8 @@ class ProgressRenderer:
         """Render one event."""
         if event.kind == "turn_start":
             self._on_turn_start(event)
+        elif event.kind == "status":
+            self._on_status(event)
         elif event.kind == "assistant_text":
             self._on_assistant_text(event)
         elif event.kind == "tool_start":
@@ -139,8 +139,23 @@ class ProgressRenderer:
         self.turns_seen = max(self.turns_seen, event.turn)
         self._start_spinner(f"thinking… {self._turn_label(event.turn)}")
 
+    def _on_status(self, event: AgentEvent) -> None:
+        """Show work that happens before the graph emits its first turn."""
+        self._stop_spinner()
+        label = event.detail or "working…"
+        if event.meta.get("level") == "error":
+            self._console.print(f"  [yellow]⚠ {label}[/yellow]")
+            self._start_spinner("continuing…")
+            return
+        self._console.print(f"  [dim]{label}[/dim]")
+        self._start_spinner(label)
+
     def _on_assistant_text(self, event: AgentEvent) -> None:
         self._stop_spinner()
+        # Final answers are rendered once by the REPL from RunResult. Printing
+        # here as well would duplicate every conversational response.
+        if event.meta.get("final") == "true":
+            return
         if event.detail:
             self._console.print(f"  [dim]{event.detail}[/dim]")
         # The model spoke but has not acted yet, so the wait resumes.

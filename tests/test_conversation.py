@@ -61,6 +61,14 @@ class TestContent:
         ctx = build_context([_turn(outcome="failed")])
         assert "failed" in ctx.text
 
+    def test_answered_turn_preserves_the_answer_without_claiming_a_file_change(self) -> None:
+        ctx = build_context([
+            _turn(outcome="answered", task="what does this do?", summary="It parses TOML.")
+        ])
+        assert "answered directly" in ctx.text
+        assert "no repository change" in ctx.text
+        assert "It parses TOML." in ctx.text
+
     def test_accepted_says_the_change_is_present(self) -> None:
         """The agent must not re-apply a change that is already on disk."""
         ctx = build_context([_turn(outcome="accepted")])

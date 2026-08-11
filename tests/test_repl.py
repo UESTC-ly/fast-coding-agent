@@ -17,7 +17,9 @@ import pytest
 from rich.console import Console
 
 from qqcode.config import Config, ProviderConfig
-from qqcode.memory.session import SessionRecord
+from qqcode.login import LoginResult
+from qqcode.memory.session import SessionRecord, SessionStore, TurnRecord
+from qqcode.model_selector import ModelSelection
 from qqcode.models.protocol import CostLedger
 from qqcode.orchestrator import RunResult
 from qqcode.repl import make_confirm, render_review, run_repl
@@ -41,20 +43,27 @@ def _console(inputs: list[str]) -> Console:
 def _config() -> Config:
     return Config(
         anthropic=ProviderConfig(api_key="fake", base_url=None),
-        openai=None,
+        openai=ProviderConfig(api_key="fake-openai", base_url=None),
         default_provider="anthropic",
+        default_model="claude-sonnet-5",
     )
 
 
 def _result(
-    *, success: bool = True, rejected: bool = False, changed: tuple[str, ...] = ("a.py",)
+    *,
+    success: bool = True,
+    rejected: bool = False,
+    changed: tuple[str, ...] = ("a.py",),
+    finish_reason: str = "",
+    reasoning: str = "did the thing",
+    mode_used: str = "fastpath",
 ) -> RunResult:
     return RunResult(
         success=success,
-        mode_used="fastpath",
-        finish_reason="rejected" if rejected else "fastpath_ok",
+        mode_used=mode_used,
+        finish_reason=finish_reason or ("rejected" if rejected else "fastpath_ok"),
         changed_files=frozenset(changed),
-        reasoning="did the thing",
+        reasoning=reasoning,
         ledger=CostLedger(),
         rejected=rejected,
     )
@@ -91,8 +100,212 @@ class TestLoopControl:
         assert [t.task for t in session.turns] == ["first task", "second task"]
         assert session.accepted_count == 2
 
+    def test_bare_quit_is_sent_to_the_agent(self, repo: Path) -> None:
+        console = _console(["quit", "/quit"])
+        with patch("qqcode.repl.run_task", return_value=_result()) as rt:
+            run_repl(repo, _config(), console=console)
+        assert rt.call_args.args[0] == "quit"
+
+    def test_unknown_slash_command_is_not_sent_to_the_agent(self, repo: Path) -> None:
+        console = _console(["/does-not-exist", "/quit"])
+        with patch("qqcode.repl.run_task") as rt:
+            run_repl(repo, _config(), console=console)
+        rt.assert_not_called()
+        assert "Unknown command" in console.file.getvalue()  # type: ignore[attr-defined]
+
+    def test_welcome_contains_orange_cat_shape(self, repo: Path) -> None:
+        console = _console(["/quit"])
+        run_repl(repo, _config(), console=console)
+        assert "o.o" in console.file.getvalue()  # type: ignore[attr-defined]
+
+
+class TestSlashCommands:
+    def test_help_is_local(self, repo: Path) -> None:
+        console = _console(["/help", "/quit"])
+        with patch("qqcode.repl.run_task") as rt:
+            run_repl(repo, _config(), console=console)
+        rt.assert_not_called()
+        assert "/login" in console.file.getvalue()  # type: ignore[attr-defined]
+        assert "/model" in console.file.getvalue()  # type: ignore[attr-defined]
+
+    def test_login_switch_requires_a_model_before_the_next_request(self, repo: Path) -> None:
+        console = _console(["/login", "task", "/quit"])
+        login = LoginResult(
+            provider="openai",
+            provider_config=ProviderConfig(
+                api_key="fake",
+                base_url="https://gateway.example/v1",
+            ),
+            path=repo / "env",
+        )
+        with (
+            patch("qqcode.repl.configure_provider", return_value=login),
+            patch("qqcode.repl.run_task", return_value=_result()) as rt,
+        ):
+            run_repl(repo, _config(), console=console)
+
+        rt.assert_not_called()
+        assert "Run /model" in console.file.getvalue()  # type: ignore[attr-defined]
+
+    def test_unconfigured_request_points_to_login_without_calling_agent(
+        self, repo: Path
+    ) -> None:
+        console = _console(["hello", "/quit"])
+        config = Config(anthropic=None, openai=None, default_provider="anthropic")
+
+        with patch("qqcode.repl.run_task") as rt:
+            session = run_repl(repo, config, console=console)
+
+        rt.assert_not_called()
+        assert session.turns == []
+        assert "Run /login" in console.file.getvalue()  # type: ignore[attr-defined]
+
+    def test_request_without_a_model_points_to_model_without_calling_agent(
+        self, repo: Path
+    ) -> None:
+        console = _console(["hello", "/quit"])
+        config = Config(
+            anthropic=ProviderConfig(api_key="fake"),
+            openai=None,
+            default_provider="anthropic",
+        )
+
+        with patch("qqcode.repl.run_task") as rt:
+            session = run_repl(repo, config, console=console)
+
+        rt.assert_not_called()
+        assert session.turns == []
+        assert "Run /model" in console.file.getvalue()  # type: ignore[attr-defined]
+
+    def test_model_picker_updates_later_turns(self, repo: Path) -> None:
+        console = _console(["/model", "task", "/quit"])
+        selection = ModelSelection(
+            provider="openai",
+            model="gpt-5.6-terra",
+            reasoning_effort="high",
+            persisted=False,
+        )
+        with (
+            patch("qqcode.repl.select_model", return_value=selection),
+            patch("qqcode.repl.run_task", return_value=_result()) as rt,
+        ):
+            run_repl(repo, _config(), console=console)
+
+        assert rt.call_args.kwargs["provider"] == "openai"
+        assert rt.call_args.kwargs["model"] == "gpt-5.6-terra"
+        assert rt.call_args.kwargs["reasoning_effort"] == "high"
+
+    def test_ctrl_c_cancels_model_picker_without_ending_the_repl(self, repo: Path) -> None:
+        console = _console(["/model", "task", "/quit"])
+        with (
+            patch("qqcode.repl.select_model", side_effect=KeyboardInterrupt),
+            patch("qqcode.repl.run_task", return_value=_result()) as rt,
+        ):
+            run_repl(repo, _config(), console=console)
+        assert rt.call_args.args[0] == "task"
+        assert "selection cancelled" in console.file.getvalue()  # type: ignore[attr-defined]
+
+    def test_direct_model_command_accepts_a_known_model(self, repo: Path) -> None:
+        console = _console(["/model gpt-5.6-sol", "task", "/quit"])
+        with patch("qqcode.repl.run_task", return_value=_result()) as rt:
+            run_repl(repo, _config(), console=console)
+        assert rt.call_args.kwargs["provider"] == "openai"
+        assert rt.call_args.kwargs["model"] == "gpt-5.6-sol"
+
+    def test_effort_command_updates_later_turns(self, repo: Path) -> None:
+        console = _console(["/effort xhigh", "task", "/quit"])
+        with patch("qqcode.repl.run_task", return_value=_result()) as rt:
+            run_repl(
+                repo,
+                _config(),
+                console=console,
+                provider="openai",
+                model="gpt-5.6-sol",
+            )
+        assert rt.call_args.kwargs["reasoning_effort"] == "xhigh"
+
+    def test_effort_command_updates_anthropic_later_turns(self, repo: Path) -> None:
+        console = _console(["/effort high", "task", "/quit"])
+        with patch("qqcode.repl.run_task", return_value=_result()) as rt:
+            run_repl(repo, _config(), console=console)
+        assert rt.call_args.kwargs["reasoning_effort"] == "high"
+
+    def test_fork_copies_history_into_a_new_session(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        store = SessionStore(tmp_path / "fork.db")
+        console = _console(["first", "/fork", "second", "/quit"])
+        with patch("qqcode.repl.run_task", return_value=_result()) as rt:
+            forked = run_repl(repo, _config(), console=console, session_store=store)
+
+        sessions = store.recent()
+        source = next(item for item in sessions if item.id != forked.id)
+        assert [turn.task for turn in source.turns] == ["first"]
+        assert [turn.task for turn in forked.turns] == ["first", "second"]
+        assert "first" in rt.call_args.kwargs["history"]
+        store.close()
+
+    def test_resume_switches_the_history_used_by_the_next_turn(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        store = SessionStore(tmp_path / "resume.db")
+        prior = SessionRecord(repo=str(repo.resolve()))
+        prior.turns.append(
+            TurnRecord(task="earlier request", outcome="answered", summary="earlier answer")
+        )
+        store.save(prior)
+        console = _console([f"/resume {prior.short_id}", "next", "/quit"])
+
+        with patch("qqcode.repl.run_task", return_value=_result()) as rt:
+            resumed = run_repl(repo, _config(), console=console, session_store=store)
+
+        assert resumed.id == prior.id
+        assert "earlier request" in rt.call_args.kwargs["history"]
+        store.close()
+
+    def test_resuming_the_active_session_does_not_switch_or_clear_state(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        store = SessionStore(tmp_path / "same.db")
+        current = SessionRecord(repo=str(repo.resolve()))
+        store.save(current)
+        console = _console([f"/resume {current.short_id}", "/quit"])
+
+        resumed = run_repl(
+            repo,
+            _config(),
+            console=console,
+            session_store=store,
+            resume=current,
+        )
+
+        assert resumed.id == current.id
+        assert store.count() == 1
+        assert "already active" in console.file.getvalue()  # type: ignore[attr-defined]
+        store.close()
+
 
 class TestTurnOutcomes:
+    def test_direct_response_is_answered_not_applied_or_undoable(self, repo: Path) -> None:
+        console = _console(["hello", "/undo", "/exit"])
+        answer = _result(
+            changed=(),
+            finish_reason="direct_response",
+            reasoning="Hello. How can I help?",
+            mode_used="fullagent",
+        )
+
+        with patch("qqcode.repl.run_task", return_value=answer):
+            session = run_repl(repo, _config(), console=console)
+
+        assert session.turns[0].outcome == "answered"
+        assert session.accepted_count == 0
+        output = console.file.getvalue()  # type: ignore[attr-defined]
+        assert "Answered" in output
+        assert "Hello. How can I help?" in output
+        assert "Applied" not in output
+        assert "Nothing to undo" in output
+
     def test_rejected_turn_is_not_counted_as_accepted(self, repo: Path) -> None:
         console = _console(["do it", "/exit"])
         with patch("qqcode.repl.run_task", return_value=_result(success=False, rejected=True)):
@@ -240,13 +453,29 @@ class TestSessionAccounting:
         assert rt.call_args.kwargs["provider"] == "openai"
         assert rt.call_args.kwargs["model"] == "gpt-4o-mini"
 
-    def test_model_defaults_to_none(self, repo: Path) -> None:
+    def test_configured_provider_and_default_model_reach_run_task(self, repo: Path) -> None:
         console = _console(["task", "/exit"])
         with patch("qqcode.repl.run_task", return_value=_result()) as rt:
             run_repl(repo, _config(), console=console)
 
-        assert rt.call_args.kwargs["model"] is None
-        assert rt.call_args.kwargs["provider"] is None
+        assert rt.call_args.kwargs["model"] == "claude-sonnet-5"
+        assert rt.call_args.kwargs["provider"] == "anthropic"
+        assert rt.call_args.kwargs["reasoning_effort"] is None
+
+    def test_configured_anthropic_effort_reaches_run_task(self, repo: Path) -> None:
+        config = Config(
+            anthropic=ProviderConfig(api_key="fake"),
+            openai=None,
+            default_provider="anthropic",
+            default_model="claude-sonnet-5",
+            default_reasoning_effort="medium",
+        )
+        console = _console(["task", "/exit"])
+
+        with patch("qqcode.repl.run_task", return_value=_result()) as rt:
+            run_repl(repo, config, console=console)
+
+        assert rt.call_args.kwargs["reasoning_effort"] == "medium"
 
 
 class TestPersistence:

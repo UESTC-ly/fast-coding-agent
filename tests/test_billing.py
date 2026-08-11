@@ -301,6 +301,36 @@ def test_retry_succeeds_and_is_marked_as_retried() -> None:
     assert policy.slept == [1.0]  # type: ignore[attr-defined]
 
 
+def test_retry_emits_visible_status_before_sleeping() -> None:
+    events = []
+    policy = no_sleep_policy()
+    adapter = ScriptedAdapter(
+        [ProviderError("origin unavailable", status_code=502), completion()]
+    )
+    client = BilledClient(
+        adapter,
+        ledger=CostLedger(),
+        retry_policy=policy,
+        on_event=events.append,
+    )
+
+    client.invoke(MESSAGES, phase="fastpath")
+
+    assert len(events) == 1
+    event = events[0]
+    assert event.kind == "status"
+    assert event.detail == "fastpath · provider HTTP 502 · retry 2/3 in 1s"
+    assert event.meta == {
+        "phase": "fastpath",
+        "level": "error",
+        "status_code": "502",
+        "attempt": "2",
+        "max_attempts": "3",
+        "delay_seconds": "1",
+    }
+    assert policy.slept == [1.0]  # type: ignore[attr-defined]
+
+
 def test_every_attempt_counts_toward_the_ledger() -> None:
     """A call that succeeds on the third attempt bills for all three."""
     ledger = CostLedger()

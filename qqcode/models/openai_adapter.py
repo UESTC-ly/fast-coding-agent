@@ -229,8 +229,8 @@ class OpenAIAdapter:
                 `chat.completions.create`.
             tier_models: Override the tier-to-model mapping.
             reasoning_effort: Sent as `reasoning_effort` on every request when
-                set ("low"/"medium"/"high"). Omitted entirely when None so the
-                provider default applies and non-reasoning models stay working.
+                set. Omitted entirely when None so the provider default applies
+                and non-reasoning models stay working.
         """
         self._client = client
         self._tier_models = dict(tier_models or TIER_MODELS)

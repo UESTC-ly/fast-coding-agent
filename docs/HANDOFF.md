@@ -1,14 +1,51 @@
 # QQCode LangGraph 最新交接
 
-更新日期：2026-08-10
+更新日期：2026-08-11
 
 工作区：`/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli`
 
-分支：`feature/cli-enhancement`
+稳定发布：`main` / `v1.3.0`（由 `feature/cli-enhancement` 快进合并）
 
 ## 0. 项目定位：后续工作不得偏离
 
-QQCode 的产品目标是**完成用户任务**，不是追求 FastPath 命中率。
+QQCode 是一个**通用的、仓库感知的 CLI Agent**。裸命令 `qqcodecli` 进入统一交互页；
+用户不需要先选择“聊天模式”或“任务模式”。同一个输入可以是闲聊、知识问答、代码解释
+或仓库修改请求，由 LLM 根据请求自行选择直接返回文本，还是调用工具读取、修改和验证仓库。
+工具是 Agent 的可用动作，不是每轮成功的必要条件。
+
+统一完成语义如下：
+
+1. 没有工具调用但有非空文本：`direct_response`，该轮成功；
+2. 有工具调用：执行工具并继续 ReAct 循环；若产生代码修改，再经过 acceptance、人工确认
+   和 finalize 等适用门；
+3. 没有工具调用且没有非空文本：才累计 empty；连续两次真正空响应后判为 `stuck`。
+
+`--task` 只是面向脚本的一次性输入入口，不代表另一种 Agent；`--chat` 只保留为隐藏的兼容
+别名。交互和一次性调用最终都进入同一个 `run_task` 编排链。
+
+启动页是只读 dashboard，展示当前 provider、model/effort、路由模式、仓库、已配置适配器，
+并把重复的配置来源合并成一行；它不读取 stdin。因此欢迎页（含橘猫字符元素）后的第一个
+`›` 就是 Agent 输入，第一条消息不会再被模型配置菜单吞掉。所有本地控制都保留在 `/`
+命令空间内，普通文本（包括裸 `quit`）仍会发送给 LLM：
+
+- `/login`：用上下箭头选择 OpenAI-compatible 或 Anthropic-compatible，交互输入 base URL
+  和可见、可粘贴的 API key，原子写入权限为 `0600` 的 `~/.config/qqcode/env`，并立即切换当前 session；保存
+  过程不调用 Provider，连接只会在下一条真实请求时验证；切换 Provider 会清除旧 Provider
+  的 model/effort pin，保持同一 Provider 则保留；切换后必须先用 `/model` 选择模型；
+- `/model [model]`：无参数时打开方向键选择器；上下切模型，左右切 effort；
+  `Enter` 保存为默认，`s` 仅用于当前 session，`Esc` 取消；
+- `/effort <default|low|medium|high|xhigh>`：修改当前 Provider 的 effort。OpenAI 使用
+  `reasoning_effort`；Anthropic 使用 `output_config.effort`，普通调用同时启用 adaptive thinking；
+- `/sessions`、`/resume [id]`、`/fork`：列出、切换或复制会话历史。fork 生成新 session id，
+  但仓库工作树仍是同一个；resume/fork 后会清空仅存在于当前进程的 undo 栈；
+- `/status`、`/undo`、`/help`、`/quit`：查看状态、撤销、帮助和退出。
+
+model/effort pin 属于 Provider 作用域：高优先级项目配置选择 Anthropic 时，不会继承低优先级
+全局 OpenAI 的 model/effort。**没有显式 model pin 时，REPL 和 `run_task` 都在创建 client 前
+拒绝请求并提示 `/model` 或 `--model`；不得回落到 adapter 内置 tier 模型。** 低层 adapter
+仍保留 tier map 用于独立调用和测试，但产品编排链始终通过 `uniform_tiers()` 使用用户配置模型。
+
+QQCode 的产品目标是**完成用户请求**，不是追求 FastPath 命中率。
 
 FastPath 是简单和中等任务上的机会型优化：适用时减少模型调用和 token；不适用、信心不足
 或安全条件不满足时，可以直接进入 FullAgent。以下三条路径只要隐藏 acceptance 通过，
@@ -45,6 +82,11 @@ acceptance 失败，FullAgent 不会获得兜底机会。因此优化优先级�
   override 将 clean 候选集从 8 扩到 11；
 - `43c56c355851df1fee25f6760fe56ad53fd54f7a`：曾以 replacement 修复 7 个 v4 任务；该任务集
   现已退役，这个提交只保留为历史实现边界。
+
+`v1.3.0` 稳定快照纳入统一 Agent 交互：`graph.py` 接受非空文本为 `direct_response`，
+`full_agent.py` 使用通用 Agent prompt，`orchestrator.py` 区分直接回答与仓库变更，
+`cli.py`/`repl.py` 将裸命令作为统一入口，`router.py` 将问答和信息请求交给通用 Full Agent，
+并让 L1 确认 L0 的 FastPath 候选。
 
 最早 36 条完整模型结果及其全部已有原始收据已经单独冻结，见
 [历史完整基线存档](FASTPATH_HISTORICAL_BASELINE.md)。它们不与 v4 中止批次或未来新 suite
@@ -178,14 +220,24 @@ sealed commit 完成独立审查前，禁止 live model run。完整实施和停
 
 最近一次源代码完整验证记录：
 
-- 全套 pytest：`804 passed, 2 xfailed`；
-- Ruff：`All checks passed!`；
-- mypy（`qqcode` + `benchmarks/qqcode_benchmark.py`）：`Success: no issues found in 48 source files`；
+- 统一 Agent 改动后的离线 pytest：
+  `PATH="$PWD/.venv/bin:$PATH" .venv/bin/python -m pytest
+  --ignore=tests/test_paired_statistics.py -q` → `955 passed, 2 xfailed in 15.56s`；本地
+  paired-statistics 草案未纳入 `v1.3.0`，因此没有混入分母；
+- `/login`、配置、欢迎页、CLI、REPL、model selector 聚焦测试：`141 passed`；
+- 稳定发布范围 Ruff：`All checks passed!`；
+- mypy 以当前 `.venv` 的 Python 3.13 语义检查 `qqcode`：
+  `Success: no issues found in 49 source files`。按 `pyproject.toml` 的 Python 3.11 目标直接运行时，
+  本地环境仍会先在未跟踪统计草案安装的 NumPy 2.5.2 stub 中遇到 Python 3.12
+  `type` 语法并停止，尚未进入项目代码；`v1.3.0` 已不再声明 NumPy/SciPy
+  运行时依赖；
+- `qqcodecli --help` 已验证裸命令入口可用，公开参数中没有 `--chat`；
 - v4 repaired fixture：7/7 双向 ready（历史；任务集现已退役）；
 - v4 候选集：18/18 双向 ready（历史；不是能力结果）；
 - 三个 live smoke：均 5/5 checks（只证明当时链路）。
 
-分支尚未 push。提交时使用 `.venv` PATH，禁止 `--no-verify`。
+稳定发布必须让远端 `main` 与 `v1.3.0` 指向同一提交。提交和推送使用 `.venv` PATH，
+禁止 `--no-verify`。
 
 ## 8. 操作护栏
 
@@ -198,13 +250,16 @@ sealed commit 完成独立审查前，禁止 live model run。完整实施和停
 - 原始收据只追加、不回写；分类修正进入派生报告。
 - 历史 36 条 Git 存档不得改写；hash 不一致时先停止并调查。
 - 不为某个 task id、模型名或历史错误文本增加特殊成功规则。
-- `qqcode/routing/`、`qqcode/agents/` 当前无新增修改。
+- 统一 Agent 改动涉及 `qqcode/routing/router.py`、`qqcode/agents/graph.py` 和
+  `qqcode/agents/full_agent.py`；后续不得按旧交接误判为无改动并回退。
 
 ## 9. 仍未完成
 
 - `fastpath-contract-v1` 尚未实现或密封，任何新命中率和完成率都还是“未测”。
-- v4 execute fail-closed guard 尚未实现；在此之前必须遵守本交接的人工禁跑护栏。
-- 新仪器还缺逐轮 assistant/tool event 和 candidate patch 的通用持久化。
 - FastPath 假阳性后的安全升级机制尚未设计或实现。
-- CLI 交互菜单目前只管理 `DEFAULT_PROVIDER` 和 `DEFAULT_MODEL`；base URL 和 API key 仍通过
-  项目 `.env` 或 `~/.config/qqcode/env` 配置，交互页不会写 credential。
+- 新 sealed task suite 及可审计的 paired statistics 尚未完成，因此不能开始新的证明性全量测试。
+- 本地未跟踪的 paired-statistics 草案有已知失败契约，不属于 `v1.3.0`，不得混入稳定版本。
+- `/login` 已能写 base URL/API key，但不会产生额外计费请求来探测远端；“配置已保存”不能
+  表述为“API 已验证”。shell 或项目 `.env` 中的同名值仍高于全局文件，启动页会提示 shell
+  override，项目缺失的凭据可由全局配置补齐；但一个 Provider 的 API key 与 base URL 只从
+  同一来源组装，仓库级 `.env` 不能把全局 key 重定向到仓库指定的 endpoint。

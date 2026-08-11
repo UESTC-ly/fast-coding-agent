@@ -102,10 +102,10 @@ class TraceRecord:
     # Routing metadata
     route_layer: str = ""        # "l0" | "l1_l2" | "fallback" | "mode_forced"
     route_decision: str = ""     # "fastpath" | "fullagent"
-    l0_triggered: bool = False
+    l0_triggered: bool = False  # True for a final L0 rule or an L0 candidate confirmed by L1
     l0_reason: str = ""
-    l1_decision: str = ""        # Raw L1 verdict; empty when L0 fired
-    l1_confidence: float = 0.0   # Raw L1 confidence; 0.0 when L0 fired
+    l1_decision: str = ""        # Raw L1 verdict; may coexist with an L0 candidate
+    l1_confidence: float = 0.0   # Raw L1 confidence when L1 was consulted
     l2_override: bool = False
     l2_reason: str = ""
     files_hint_count: int = 0

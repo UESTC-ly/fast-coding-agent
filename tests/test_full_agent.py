@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from qqcode.agents.full_agent import FullAgentInput, execute_full_agent
+from qqcode.events import AgentEvent
 from qqcode.models.billing import BilledClient, RetryPolicy
 from qqcode.models.errors import BudgetExhaustedError, ProviderError
 from qqcode.models.protocol import (
@@ -48,6 +49,15 @@ def text_completion(text: str = "thinking...") -> Completion:
         content=[TextContent(text=text)],
         stop_reason="end_turn",
         usage=Usage(input_tokens=50, output_tokens=20),
+        raw={},
+    )
+
+
+def empty_completion() -> Completion:
+    return Completion(
+        content=[],
+        stop_reason="end_turn",
+        usage=Usage(input_tokens=50, output_tokens=0),
         raw={},
     )
 
@@ -279,11 +289,30 @@ class TestFullAgentLoop:
         assert result.finish_reason == "max_turns"
         assert result.turns_used == 3
 
-    def test_stuck_two_text_turns(self) -> None:
-        client = make_client([text_completion("thinking"), text_completion("still thinking")])
+    def test_text_response_finishes_the_turn_without_tools(self) -> None:
+        events: list[AgentEvent] = []
+        client = make_client([text_completion("Hello. How can I help?")])
+
+        result = execute_full_agent(
+            self._inp(on_event=events.append), self.workspace, client
+        )
+
+        assert result.success
+        assert result.finish_reason == "direct_response"
+        assert result.reasoning == "Hello. How can I help?"
+        assert result.turns_used == 1
+        assert client._ledger.calls == 1  # noqa: SLF001
+        assert any(
+            event.kind == "finish" and event.detail == "direct_response"
+            for event in events
+        )
+
+    def test_stuck_requires_two_empty_responses(self) -> None:
+        client = make_client([empty_completion(), empty_completion()])
         result = execute_full_agent(self._inp(), self.workspace, client)
         assert result.finish_reason == "stuck"
         assert not result.success
+        assert result.turns_used == 2
 
     def test_stuck_repeated_same_error(self) -> None:
         # .env write fails with same error 3 times

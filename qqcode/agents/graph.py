@@ -5,9 +5,9 @@ The ReAct loop runs as a two-node graph:
     START → call_model ─(tool calls)──► run_tools → call_model → ...
                         └─(finished)──► END
 
-Termination is set inside `call_model` (explicit finish, stuck, budget, max_turns)
-and inside `run_tools` (stuck-on-same-error). The conditional edge reads
-`finish_reason`; anything non-empty routes to END.
+Termination is set inside `call_model` (direct response, explicit finish, stuck,
+budget, max_turns) and inside `run_tools` (stuck-on-same-error). The conditional
+edge reads `finish_reason`; anything non-empty routes to END.
 
 Sub-agents are compiled as separate, smaller graphs with the same structure but
 restricted tools and turn budgets. They run synchronously inside the parent's
@@ -98,19 +98,26 @@ def _make_call_model(
         assistant_msg = Msg(role=Role.ASSISTANT, content=completion.content)
         tool_calls = [b for b in completion.content if isinstance(b, ToolUseContent)]
 
+        text_blocks = [
+            block.text.strip()
+            for block in completion.content
+            if isinstance(block, TextContent) and block.text.strip()
+        ]
+        response_text = "\n\n".join(text_blocks)
+
         # Prose the model emitted alongside its tool calls. This is the closest
         # thing the loop has to visible reasoning, so it is worth surfacing even
         # though the loop itself does not act on it.
-        for block in completion.content:
-            if isinstance(block, TextContent) and block.text.strip():
-                emit(
-                    on_event,
-                    AgentEvent(
-                        kind="assistant_text",
-                        turn=state["turns_used"] + 1,
-                        detail=block.text.strip(),
-                    ),
-                )
+        for text in text_blocks:
+            emit(
+                on_event,
+                AgentEvent(
+                    kind="assistant_text",
+                    turn=state["turns_used"] + 1,
+                    detail=text,
+                    meta={"final": "true"} if not tool_calls else {},
+                ),
+            )
 
         # Explicit finish via finish tool
         for call in tool_calls:
@@ -133,10 +140,40 @@ def _make_call_model(
                     "consecutive_empty": 0,
                 }
 
-        # No tool calls: stuck detection
+        # A text-only completion is a valid final answer. Tools are available,
+        # not mandatory: explanations and conversation should finish in one call.
         if not tool_calls:
+            if response_text:
+                turn = state["turns_used"] + 1
+                emit(
+                    on_event,
+                    AgentEvent(
+                        kind="finish",
+                        turn=turn,
+                        detail="direct_response",
+                        meta={"reason": "direct_response"},
+                    ),
+                )
+                return {
+                    "messages": [assistant_msg],
+                    "turns_used": turn,
+                    "consecutive_empty": 0,
+                    "finish_reason": "direct_response",
+                    "finish_summary": response_text,
+                }
+
+            # Only a genuinely empty completion counts toward stuck detection.
             new_empty = state["consecutive_empty"] + 1
             reason = "stuck" if new_empty >= 2 else ""
+            if reason:
+                emit(
+                    on_event,
+                    AgentEvent(
+                        kind="finish",
+                        turn=state["turns_used"] + 1,
+                        detail=reason,
+                    ),
+                )
             return {
                 "messages": [assistant_msg],
                 "turns_used": state["turns_used"] + 1,
