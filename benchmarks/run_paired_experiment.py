@@ -53,6 +53,9 @@ class ExperimentConfig:
     order_seed: int
     max_tasks: int | None = None
     calibration_only: bool = False
+    # When True, skip fixture preflight and run agents directly. Only safe when
+    # the task suite has already been verified offline.
+    skip_preflight: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -64,6 +67,7 @@ class ExperimentConfig:
             "order_seed": self.order_seed,
             "max_tasks": self.max_tasks,
             "calibration_only": self.calibration_only,
+            "skip_preflight": self.skip_preflight,
         }
 
     def hash(self) -> str:
@@ -193,6 +197,110 @@ def execute_paired_run(
     return run
 
 
+class PreflightError(RuntimeError):
+    """Raised when one or more tasks fail preflight checks.
+
+    The experiment is aborted before any agent runs are started; failure
+    receipts are already written to disk by the caller.
+    """
+
+    def __init__(self, failed_task_ids: list[str]) -> None:
+        n = len(failed_task_ids)
+        sample = ", ".join(failed_task_ids[:5])
+        suffix = " ..." if n > 5 else ""
+        super().__init__(
+            f"{n} task(s) failed preflight — batch aborted. "
+            f"Failed IDs: {sample}{suffix}"
+        )
+        self.failed_task_ids = failed_task_ids
+
+
+def run_preflight_phase(
+    tasks: list[dict],
+    config: ExperimentConfig,
+    cache: RepoCache,
+    qqcode_config: Config,
+) -> list[RunRecord]:
+    """Verify fixtures for every task before spending on agent runs.
+
+    Each task is checked with execute=False: the baseline suite must fail
+    (confirming the bug is present) and the reference patch must pass.
+    Returns all records regardless of outcome so the caller can save
+    receipts before deciding whether to abort.
+    """
+    venv_dir = config.output_dir / "venvs"
+    preflight_dir = config.output_dir / "preflight"
+    records: list[RunRecord] = []
+
+    for i, task in enumerate(tasks, 1):
+        task_id = task["id"]
+        print(f"  preflight [{i}/{len(tasks)}] {task_id}", flush=True)
+        run_dir = preflight_dir / task_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            fixture = _fetch_fixture(task, cache)
+            venv_python = _ensure_venv(task, venv_dir)
+        except Exception as exc:
+            # Fixture preparation itself failed — manufacture a failing record
+            # so the receipt accurately reflects what went wrong.
+            rec = RunRecord(
+                task_id=task_id,
+                category=task.get("difficulty", "unknown"),
+                mode="preflight",
+                order="preflight",
+                cycle=0,
+                agent_success=False,
+                mode_used="preflight",
+                finish_reason="fixture_error",
+                fastpath_attempted=False,
+                fastpath_success=False,
+                turns_used=0,
+                tokens_total=0,
+                tokens_routing=0,
+                tokens_fastpath=0,
+                tokens_fullagent=0,
+                tokens_subagent=0,
+                duration_ms=0.0,
+                behavioral_complete=False,
+                acceptance_output="",
+                error=f"fixture prep failed: {exc}",
+                incident_type="environment",
+                preflight_ready=False,
+                baseline_failed=None,
+                reference_passed=None,
+                sealed_manifest_sha256="",
+            )
+            records.append(rec)
+            continue
+
+        rec = _run_one(
+            task=task,
+            fixture=fixture,
+            mode_label="preflight",
+            order="preflight",
+            cycle=0,
+            cache=cache,
+            venv_python=venv_python,
+            run_dir=run_dir,
+            config=qqcode_config,
+            execute=False,
+        )
+        records.append(rec)
+
+    return records
+
+
+def save_preflight_receipts(config: ExperimentConfig, records: list[RunRecord]) -> Path:
+    """Persist preflight records as JSONL so failures are auditable after abort."""
+    path = config.output_dir / "preflight_receipts.jsonl"
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as f:
+        for rec in records:
+            f.write(json.dumps(rec.to_dict()) + "\n")
+    return path
+
+
 def run_experiment(config: ExperimentConfig) -> list[PairedRun]:
     """Execute full paired experiment.
 
@@ -218,6 +326,22 @@ def run_experiment(config: ExperimentConfig) -> list[PairedRun]:
     # Initialize infrastructure
     cache = RepoCache(config.output_dir / "repos")
     qqcode_config = Config.from_env()
+
+    # Preflight: verify all fixtures before spending on agent runs.
+    # Any failure aborts the batch and preserves receipts on disk.
+    if not config.skip_preflight:
+        print(f"Running preflight checks for {len(tasks)} task(s)...")
+        preflight_records = run_preflight_phase(tasks, config, cache, qqcode_config)
+        receipts_path = save_preflight_receipts(config, preflight_records)
+        failed_ids = [r.task_id for r in preflight_records if not r.preflight_ready]
+        if failed_ids:
+            print(
+                f"\nPreflight FAILED for {len(failed_ids)} task(s). "
+                f"Receipts saved to: {receipts_path}",
+                file=sys.stderr,
+            )
+            raise PreflightError(failed_ids)
+        print(f"✓ All {len(tasks)} task(s) passed preflight")
 
     # Execute paired runs
     results: list[PairedRun] = []
@@ -510,6 +634,11 @@ def main() -> int:
         action="store_true",
         help="Skip execution, only analyze existing results",
     )
+    parser.add_argument(
+        "--skip-preflight",
+        action="store_true",
+        help="Skip fixture preflight checks (only safe when suite was pre-verified)",
+    )
 
     args = parser.parse_args()
 
@@ -522,6 +651,7 @@ def main() -> int:
         order_seed=args.order_seed,
         max_tasks=args.max_tasks,
         calibration_only=args.calibration_only,
+        skip_preflight=args.skip_preflight,
     )
 
     print(f"Experiment config hash: {config.hash()}")
