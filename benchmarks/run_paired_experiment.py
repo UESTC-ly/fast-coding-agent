@@ -359,28 +359,33 @@ def _analyze_stratum(runs: list[PairedRun]) -> dict:
     auto_complete = [r.automatic_record.behavioral_complete for r in complete]
     forced_complete = [r.forced_full_record.behavioral_complete for r in complete]
 
-    # Extract token counts (for cost savings)
-    auto_tokens = [r.automatic_record.tokens_total for r in complete]
-    forced_tokens = [r.forced_full_record.tokens_total for r in complete]
+    # Extract model call counts for cost savings gate (gate 2: reduce model calls).
+    auto_calls = [r.automatic_record.model_calls for r in complete]
+    forced_calls = [r.forced_full_record.model_calls for r in complete]
 
-    # Terminal FastPath attempts (for false positive rate)
+    # Terminal FastPath: mode_used=="fastpath" and finish_reason=="fastpath_ok"
+    # means the agent committed without escalating. A false positive is one where
+    # behavioral_complete is False despite the FastPath claiming success.
     terminal_fp_attempts = [
         r for r in complete
         if r.automatic_record.mode_used == "fastpath"
         and r.automatic_record.finish_reason == "fastpath_ok"
     ]
-    terminal_fp_success = [
-        r.automatic_record.behavioral_complete for r in terminal_fp_attempts
-    ]
+    n_terminal = len(terminal_fp_attempts)
+    n_fp = sum(
+        1 for r in terminal_fp_attempts
+        if not r.automatic_record.behavioral_complete
+    )
 
     # Compute three gates
     completion_result = paired_risk_difference_ci(auto_complete, forced_complete)
-    cost_result = paired_bootstrap_cost_saving(auto_tokens, forced_tokens)
+    cost_result = paired_bootstrap_cost_saving(auto_calls, forced_calls)
 
-    if terminal_fp_attempts:
-        fp_result = exact_binomial_fp_upper_bound(terminal_fp_success)
-    else:
-        fp_result = None
+    fp_result = (
+        exact_binomial_fp_upper_bound(n_terminal, n_fp)
+        if n_terminal > 0
+        else None
+    )
 
     return {
         "n_pairs": len(complete),
@@ -392,19 +397,64 @@ def _analyze_stratum(runs: list[PairedRun]) -> dict:
             "non_inferior": completion_result.non_inferior,
         },
         "cost_savings": {
-            "mean_saving_tokens": cost_result.mean_saving,
+            "observed_saving_frac": cost_result.observed_saving,
             "ci_lower": cost_result.ci_lower,
-            "ci_upper": cost_result.ci_upper,
-            "positive_saving": cost_result.positive_saving,
+            "significantly_positive": cost_result.significantly_positive,
+            "total_auto_calls": cost_result.total_auto_calls,
+            "total_forced_calls": cost_result.total_forced_calls,
         },
         "false_positive": {
-            "terminal_attempts": len(terminal_fp_attempts),
-            "failures": len(terminal_fp_attempts) - sum(terminal_fp_success) if terminal_fp_attempts else 0,
+            "terminal_attempts": n_terminal,
+            "false_positives": n_fp,
             "rate_pct": fp_result.rate_pct if fp_result else None,
             "upper_bound_pct": fp_result.upper_bound_pct if fp_result else None,
             "acceptable": fp_result.acceptable if fp_result else None,
-        } if terminal_fp_attempts else None,
+        } if n_terminal > 0 else None,
     }
+
+
+def _print_analysis(analysis: dict) -> None:
+    """Print a human-readable summary of analyze_results() output."""
+    print(f"\nExperiment config hash: {analysis['config_hash']}")
+    print(f"Total pairs: {analysis['total_pairs']}")
+
+    for stratum in ("simple", "medium"):
+        s = analysis.get(stratum)
+        if s is None:
+            continue
+        print(f"\n[{stratum.upper()}] n={s.get('n_pairs', 0)}")
+
+        if "error" in s:
+            print(f"  ERROR: {s['error']}")
+            continue
+
+        c = s["completion"]
+        status = "✓ PASS" if c["non_inferior"] else "✗ FAIL"
+        print(
+            f"  Gate 1 completion  {status}  "
+            f"auto={c['automatic_rate']:.1f}%  forced={c['forced_rate']:.1f}%  "
+            f"RD={c['risk_difference_pp']:.1f}pp  CI_lower={c['ci_lower_pp']:.1f}pp"
+        )
+
+        cs = s["cost_savings"]
+        status2 = "✓ PASS" if cs["significantly_positive"] else "✗ FAIL"
+        saving_pct = cs["observed_saving_frac"] * 100
+        print(
+            f"  Gate 2 cost saving {status2}  "
+            f"saving={saving_pct:.1f}%  "
+            f"({cs['total_auto_calls']} vs {cs['total_forced_calls']} calls)"
+        )
+
+        fp = s.get("false_positive")
+        if fp is None:
+            print("  Gate 3 false-pos   —  no terminal FastPath attempts")
+        else:
+            status3 = "✓ PASS" if fp["acceptable"] else "✗ FAIL"
+            print(
+                f"  Gate 3 false-pos   {status3}  "
+                f"n={fp['terminal_attempts']}  fp={fp['false_positives']}  "
+                f"upper_bound={fp['upper_bound_pct']:.1f}%"
+            )
 
 
 def main() -> int:
@@ -494,7 +544,7 @@ def main() -> int:
     analysis_path = config.output_dir / "analysis.json"
     analysis_path.write_text(json.dumps(analysis, indent=2))
 
-    print("\n" + analysis["report"])
+    _print_analysis(analysis)
     print(f"\nFull analysis saved to: {analysis_path}")
 
     return 0

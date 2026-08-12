@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from benchmarks.run_paired_experiment import (
     ExperimentConfig,
     PairedRun,
@@ -240,6 +242,82 @@ def test_statistics_integration():
         )
 
 
+def test_analyze_results_end_to_end():
+    """Verify analyze_results() and _print_analysis() run without crashing.
+
+    This test covers the full analysis path that was previously broken:
+    _analyze_stratum had wrong field names for PairedCostSavingResult and
+    exact_binomial_fp_upper_bound, and main() referenced a non-existent
+    'report' key.
+    """
+    from benchmarks.run_paired_experiment import analyze_results, _print_analysis
+    import io, contextlib
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        output_dir = Path(tmpdir)
+        config = ExperimentConfig(
+            suite_path=Path("fake.json"),
+            output_dir=output_dir,
+            provider="anthropic",
+            model="fake-model",
+            reasoning_effort="medium",
+            order_seed=42,
+        )
+
+        runs = [
+            PairedRun(
+                task_id=f"task-{i:03d}",
+                difficulty="simple",
+                order="AB" if i % 2 == 0 else "BA",
+                automatic_record=make_fake_record(
+                    f"task-{i:03d}", "automatic", i < 8
+                ),
+                forced_full_record=make_fake_record(
+                    f"task-{i:03d}", "full", i < 9
+                ),
+            )
+            for i in range(10)
+        ]
+
+        report = analyze_results(config, runs)
+
+        # Required top-level keys
+        assert "config_hash" in report
+        assert "total_pairs" in report
+        assert report["total_pairs"] == 10
+
+        # simple stratum must have all three gate keys
+        s = report["simple"]
+        assert "completion" in s
+        assert "cost_savings" in s
+        # false_positive is None when there are no terminal FastPath attempts
+        assert "false_positive" in s
+
+        # Completion fields
+        c = s["completion"]
+        assert c["automatic_rate"] == pytest.approx(80.0)
+        assert c["forced_rate"] == pytest.approx(90.0)
+        assert c["risk_difference_pp"] == pytest.approx(-10.0, abs=0.1)
+        assert isinstance(c["non_inferior"], (bool, int))
+
+        # Cost savings fields (not the old wrong names)
+        cs = s["cost_savings"]
+        assert "observed_saving_frac" in cs
+        assert "significantly_positive" in cs
+        assert "total_auto_calls" in cs
+        assert "total_forced_calls" in cs
+
+        # _print_analysis must not crash
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            _print_analysis(report)
+        output = buf.getvalue()
+        assert "Gate 1 completion" in output
+        assert "Gate 2 cost saving" in output
+
+        print("✓ analyze_results() end-to-end OK")
+
+
 if __name__ == "__main__":
     print("=" * 60)
     print("Fake Provider Validation for Paired Experiment")
@@ -249,6 +327,7 @@ if __name__ == "__main__":
     test_order_assignment()
     test_paired_run_serialization()
     test_statistics_integration()
+    test_analyze_results_end_to_end()
 
     print("\n" + "=" * 60)
     print("✓ All fake provider validations passed")
