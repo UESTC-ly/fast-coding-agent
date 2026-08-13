@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 from rich.console import Console
 
+from qqcode.acceptance import AcceptanceHarness, AcceptanceTest
 from qqcode.config import Config, ProviderConfig
 from qqcode.models.billing import BilledClient, RetryPolicy
 from qqcode.models.protocol import Completion, CostLedger, Msg, ToolUseContent, Usage
@@ -203,16 +204,18 @@ def test_open_ended_refactor_routes_fullagent_in_english_and_chinese(task: str) 
     assert result.decision is RoutingDecision.FULLAGENT
 
 
-def test_l1_execution_or_iteration_requirement_routes_fullagent(tmp_path: Path) -> None:
+def test_redundant_l1_semantic_flags_do_not_override_a_bounded_edit(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _checks(repo, ["python", "-c", "raise SystemExit(0)"])
-    adapter = FakeAdapter([_l1("app.py", needs_execution=True)])
+    adapter = FakeAdapter(
+        [_l1("app.py", needs_execution=True, verification_required=False)]
+    )
     client = BilledClient(adapter, ledger=CostLedger())
 
     result = route_task("Change VALUE in app.py", SkillIndex(), client, repo=repo)
 
-    assert result.decision is RoutingDecision.FULLAGENT
-    assert result.l2_override is True
+    assert result.decision is RoutingDecision.FASTPATH
+    assert result.l2_override is False
 
 
 def test_explicit_low_risk_checked_edit_can_route_fastpath(tmp_path: Path) -> None:
@@ -235,6 +238,80 @@ def test_source_edit_without_checks_routes_fullagent(tmp_path: Path) -> None:
 
     assert result.decision is RoutingDecision.FULLAGENT
     assert "verification" in result.reasoning.lower()
+
+
+def test_hidden_acceptance_satisfies_the_routing_verification_gate(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    adapter = FakeAdapter([_l1("app.py")])
+    client = BilledClient(adapter, ledger=CostLedger())
+
+    result = route_task(
+        "Change VALUE in app.py from 1 to 2",
+        SkillIndex(),
+        client,
+        repo=repo,
+        acceptance_available=True,
+    )
+
+    assert result.decision is RoutingDecision.FASTPATH
+
+
+def test_hidden_acceptance_can_verify_terminal_fastpath_without_project_checks(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    harness = AcceptanceHarness(
+        [
+            AcceptanceTest(
+                name="value-updated",
+                command=(
+                    "python",
+                    "-c",
+                    "from pathlib import Path; "
+                    "assert 'VALUE = 2' in Path('app.py').read_text()",
+                ),
+            )
+        ]
+    )
+    adapter = FakeAdapter(
+        [_l1("app.py"), _replace("app.py", "VALUE = 1", "VALUE = 2")]
+    )
+
+    result = _run(
+        repo,
+        adapter,
+        mode="auto",
+        harness=harness,
+        confirm=lambda _: True,
+    )
+
+    assert result.success
+    assert result.mode_used == "fastpath"
+    assert result.verification_status == "verified"
+    assert adapter.calls == 2
+
+
+def test_passing_hidden_acceptance_does_not_mask_a_failing_project_check(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    _checks(repo, ["python", "-c", "raise SystemExit(9)"])
+    harness = AcceptanceHarness(
+        [AcceptanceTest(name="narrow-acceptance", command=("python", "-c", "pass"))]
+    )
+    adapter = FakeAdapter([_replace("app.py", "VALUE = 1", "VALUE = 2")])
+
+    result = _run(
+        repo,
+        adapter,
+        mode="fast",
+        harness=harness,
+        confirm=lambda _: True,
+    )
+
+    assert not result.success
+    assert result.finish_reason == "escalation_blocked"
+    assert (repo / "app.py").read_text() == "VALUE = 1\n"
 
 
 @pytest.mark.parametrize(

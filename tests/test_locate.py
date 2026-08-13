@@ -388,7 +388,7 @@ class TestLocatorReachesThePromptFromRunTask:
                 )
                 # `BilledClient` consumes `phase`, so the classifier is
                 # identified by its own system prompt, as in test_prefetch.py.
-                if "task routing classifier" in text:
+                if "classify_task tool call" in text:
                     return Completion(
                         content=[ToolUseContent(
                             id="l1",

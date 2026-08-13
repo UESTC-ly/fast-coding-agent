@@ -178,6 +178,7 @@ def run_task(
         on_event=on_event,
     )
     skill_index = SkillIndex.discover(repo)
+    acceptance_available = harness is not None and len(harness) > 0
 
     # Start trace record (filled in as the run progresses)
     record = TraceRecord.from_task(task) if trace_store is not None else None
@@ -235,6 +236,7 @@ def run_task(
         client,
         on_event=on_event,
         repo=repo,
+        acceptance_available=acceptance_available,
     )
 
     if record is not None:
@@ -373,10 +375,21 @@ def _try_fastpath(
             history=history,
         )
         fp = execute_fastpath(inp, workspace, client, harness=harness)
+        acceptance_verified = fp.success and harness is not None and len(harness) > 0
 
         if fp.success and require_verification:
             verification = verify_project_candidate(repo, workspace, fp.changed_files)
-            if verification.status not in {"verified", "review_only"}:
+            if verification.status == "verification_unavailable" and acceptance_verified:
+                emit(
+                    on_event,
+                    AgentEvent(
+                        kind="status",
+                        detail="hidden acceptance verified and ready for review",
+                        meta={"phase": "verification", "status": "verified"},
+                    ),
+                )
+                fp = replace(fp, verification_status="verified")
+            elif verification.status not in {"verified", "review_only"}:
                 emit(
                     on_event,
                     AgentEvent(

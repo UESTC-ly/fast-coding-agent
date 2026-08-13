@@ -112,6 +112,9 @@ def test_l1_classifier_called_when_l0_insufficient() -> None:
         and message.role.value == "system"
     )
     assert "direct text response" in system_text
+    assert "Unknown exact file names alone" in system_text
+    assert "post-patch verification" in system_text
+    assert "Do not choose FullAgent merely because code must be edited" in system_text
 
     # L2 accepted L1 decision
     assert result.decision == RoutingDecision.FASTPATH
@@ -273,19 +276,31 @@ def _fast_skill_index() -> SkillIndex:
     ])
 
 
-def _l1_naming(files: list[str], decision: str = "fastpath") -> Mock:
+def _l1_naming(
+    files: list[str], decision: str = "fastpath", **overrides: object
+) -> Mock:
     client = Mock(spec=BilledClient)
+    payload: dict[str, object] = {
+        "decision": decision,
+        "confidence": 0.9,
+        "files": files,
+        "reasoning": "Simple task",
+        "needs_exploration": False,
+        "needs_iteration": False,
+        "risk_level": "low",
+        # Legacy semantic flags deliberately conflict with the primary
+        # decision. L2 must use objective product verification instead of
+        # giving these redundant judgments a second veto.
+        "needs_execution": True,
+        "verification_required": False,
+    }
+    payload.update(overrides)
     client.invoke.return_value = Completion(
         content=[
             ToolUseContent(
                 id="call_1",
                 name="classify_task",
-                input={
-                    "decision": decision,
-                    "confidence": 0.9,
-                    "files": files,
-                    "reasoning": "Simple task",
-                },
+                input=payload,
             )
         ],
         stop_reason="tool_use",
@@ -303,6 +318,44 @@ def test_l0_fastpath_hint_asks_l1_which_files_to_prefetch() -> None:
     assert result.prefetch_hint == ("src/thing.py",)
     assert result.l0_triggered is True
     assert result.l0_reason == "L0: Skill routing hint suggests FastPath"
+
+
+def test_l0_fast_edit_is_not_rejected_by_redundant_semantic_flags() -> None:
+    client = _l1_naming(["src/thing.py"])
+
+    result = route_task(
+        "Fix the simple formatter regression",
+        _fast_skill_index(),
+        client=client,
+    )
+
+    assert result.decision is RoutingDecision.FASTPATH
+    assert result.l2_override is False
+    assert result.prefetch_hint == ("src/thing.py",)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"needs_exploration": True}, "exploration"),
+        ({"needs_iteration": True}, "iterative"),
+        ({"risk_level": "high"}, "high-impact"),
+    ],
+)
+def test_l2_still_blocks_exploration_iteration_and_high_risk(
+    overrides: dict[str, object], reason: str
+) -> None:
+    client = _l1_naming(["src/thing.py"], **overrides)
+
+    result = route_task(
+        "Fix the simple formatter regression",
+        _fast_skill_index(),
+        client=client,
+    )
+
+    assert result.decision is RoutingDecision.FULLAGENT
+    assert result.l2_override is True
+    assert reason in result.reasoning
 
 
 def test_recovered_files_never_become_the_condition_3_contract() -> None:

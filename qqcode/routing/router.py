@@ -63,6 +63,8 @@ class RoutingResult:
     l1_confidence: float = 0.0  # Raw L1 confidence when L1 was consulted
     l2_override: bool = False   # True when L2 overruled L1
     needs_exploration: bool = False
+    # Deprecated decision inputs retained for compatibility and trace replay.
+    # L2 does not trust either field as a safety boundary.
     needs_execution: bool = False
     needs_iteration: bool = False
     risk_level: str = "unknown"
@@ -125,7 +127,7 @@ L1_CLASSIFIER_SPEC = OutputSpec(
             "decision": {
                 "type": "string",
                 "enum": ["fastpath", "fullagent"],
-                "description": "Routing decision",
+                "description": "Execution path selected from the task shape",
             },
             "confidence": {
                 "type": "number",
@@ -136,17 +138,36 @@ L1_CLASSIFIER_SPEC = OutputSpec(
             "files": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Expected file paths to modify (relative to repo root)",
+                "description": (
+                    "Best estimate of 1-3 relative paths for FastPath; empty for FullAgent"
+                ),
             },
             "reasoning": {
                 "type": "string",
                 "description": "Why this routing decision",
             },
-            "needs_exploration": {"type": "boolean"},
-            "needs_execution": {"type": "boolean"},
-            "needs_iteration": {"type": "boolean"},
-            "risk_level": {"type": "string", "enum": ["low", "medium", "high"]},
-            "verification_required": {"type": "boolean"},
+            "needs_exploration": {
+                "type": "boolean",
+                "description": (
+                    "True only when locating the patch requires broad repository exploration "
+                    "beyond three prefetched files"
+                ),
+            },
+            "needs_iteration": {
+                "type": "boolean",
+                "description": (
+                    "True only when the solution requires patch-feedback cycles; deterministic "
+                    "verification after one patch does not count"
+                ),
+            },
+            "risk_level": {
+                "type": "string",
+                "enum": ["low", "medium", "high"],
+                "description": (
+                    "High only for security, authentication, destructive data, migration, "
+                    "or similarly broad-impact changes"
+                ),
+            },
         },
     },
 )
@@ -160,6 +181,7 @@ def route_task(
     on_event: EventCallback | None = None,
     *,
     repo: Path | None = None,
+    acceptance_available: bool = False,
 ) -> RoutingResult:
     """Route task through L0 → L1 → L2 pipeline.
 
@@ -169,6 +191,9 @@ def route_task(
         client: Billed model client for L1 confirmation (if None, an unknown
             FastPath candidate falls back to the general Full Agent).
         thresholds: Calibration overrides; defaults to DEFAULT_THRESHOLDS.
+        acceptance_available: A trusted external acceptance harness will run on
+            the actual candidate, so missing project-local checks need not block
+            FastPath before candidate generation.
 
     Returns:
         RoutingResult with decision, file hints, and trace metadata.
@@ -179,7 +204,9 @@ def route_task(
     l0_result = _l0_classify(task, skill_index, t)
     if l0_result:
         return _repo_gate(
-            _add_prefetch_hint(l0_result, task, client, t, on_event=on_event), repo
+            _add_prefetch_hint(l0_result, task, client, t, on_event=on_event),
+            repo,
+            acceptance_available=acceptance_available,
         )
 
     # L1: Cheap classifier (requires client)
@@ -187,7 +214,11 @@ def route_task(
         l1_result = _l1_classify(task, client, on_event=on_event)
         if l1_result:
             # L2: Hard gate on L1 output
-            return _repo_gate(_l2_gate(l1_result, t), repo)
+            return _repo_gate(
+                _l2_gate(l1_result, t),
+                repo,
+                acceptance_available=acceptance_available,
+            )
 
     # FastPath can only return a repository patch. When classification is
     # unavailable, preserve general Agent behavior rather than forcing an
@@ -341,11 +372,22 @@ def _l1_classify(
     Returns classification or None on error. The returned RoutingResult carries
     l1_decision and l1_confidence so replay can re-apply L2 without another call.
     """
-    system = """You are a task routing classifier. Decide which internal execution path fits:
-- FastPath: The user explicitly requests a repository change that is well-defined,
-  limited to 1-3 files, and needs no exploration or iteration.
-- FullAgent: The request can be satisfied with a direct text response, is conversational
-  or informational, or needs repository tools, investigation, iteration, or broader edits.
+    system = """You route a request between two internal execution paths.
+
+FastPath fits an explicit, bounded repository change that is likely solvable in one
+patch attempt across 1-3 files. It receives the request plus up to three prefetched
+repository files, can edit code, and supports deterministic post-patch verification.
+Give your best estimate of the relevant relative file paths. Unknown exact file names alone
+do not require FullAgent when the behavior and likely change are otherwise localized.
+Set needs_exploration only for broad pre-patch discovery, needs_iteration only for required
+patch-feedback cycles, and risk_level=high only for genuinely high-impact changes.
+
+FullAgent fits a direct text response, a conversational or informational request, a broad or
+high-risk change, or work whose solution must first be discovered through wide repository
+exploration, runtime/command investigation, or iterative patch-and-feedback cycles.
+
+Do not choose FullAgent merely because code must be edited, tests should run after the patch,
+or a small amount of prefetched repository context is useful.
 
 Output ONLY the classify_task tool call."""
 
@@ -409,9 +451,7 @@ Output ONLY the classify_task tool call."""
                     needs_execution=bool(data.get("needs_execution", False)),
                     needs_iteration=bool(data.get("needs_iteration", False)),
                     risk_level=str(data.get("risk_level", "unknown")),
-                    verification_required=bool(
-                        data.get("verification_required", decision is RoutingDecision.FASTPATH)
-                    ),
+                    verification_required=bool(data.get("verification_required", False)),
                 )
             except (KeyError, TypeError, ValueError):
                 return None
@@ -441,18 +481,28 @@ def _l2_gate(
                 reasoning="L2: FastPath requires explicit target files",
                 l2_override=True,
             )
-        if (
-            l1_result.needs_exploration
-            or l1_result.needs_execution
-            or l1_result.needs_iteration
-            or l1_result.risk_level == "high"
-            or not l1_result.verification_required
-        ):
+        if l1_result.needs_exploration:
             return replace(
                 l1_result,
                 decision=RoutingDecision.FULLAGENT,
                 confidence=1.0,
-                reasoning="L2: task requires exploration, execution, iteration, or reliable verification",
+                reasoning="L2: task requires broad pre-patch repository exploration",
+                l2_override=True,
+            )
+        if l1_result.needs_iteration:
+            return replace(
+                l1_result,
+                decision=RoutingDecision.FULLAGENT,
+                confidence=1.0,
+                reasoning="L2: task requires iterative patch-feedback cycles",
+                l2_override=True,
+            )
+        if l1_result.risk_level == "high":
+            return replace(
+                l1_result,
+                decision=RoutingDecision.FULLAGENT,
+                confidence=1.0,
+                reasoning="L2: task has high-impact change risk",
                 l2_override=True,
             )
         if len(l1_result.files_hint) > thresholds.max_files:
@@ -481,9 +531,16 @@ def _l2_gate(
     return l1_result
 
 
-def _repo_gate(result: RoutingResult, repo: Path | None) -> RoutingResult:
+def _repo_gate(
+    result: RoutingResult,
+    repo: Path | None,
+    *,
+    acceptance_available: bool = False,
+) -> RoutingResult:
     """Require an applicable deterministic check before automatic FastPath."""
     if repo is None or result.decision is not RoutingDecision.FASTPATH:
+        return result
+    if acceptance_available:
         return result
     paths = result.files_hint or result.prefetch_hint
     capability = verification_capability(repo, frozenset(paths))

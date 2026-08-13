@@ -403,7 +403,7 @@ class TestReachableFromRunTask:
                     for block in msg.content  # type: ignore[attr-defined]
                     if isinstance(block, TextContent)
                 )
-                if "task routing classifier" in text:
+                if "classify_task tool call" in text:
                     return Completion(
                         content=[ToolUseContent(
                             id="l1",
@@ -514,7 +514,7 @@ class TestAdvisoryHintReachesThePrompt:
                 )
                 # `BilledClient` consumes `phase`, so it never reaches the
                 # adapter; the classifier's own system prompt identifies the call.
-                if "task routing classifier" in text:
+                if "classify_task tool call" in text:
                     return Completion(
                         content=[ToolUseContent(
                             id="l1",
