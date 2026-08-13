@@ -87,8 +87,14 @@ TASK_REPLACEMENT_FIELDS = frozenset(
         "fixture_overrides",
     }
 )
-LOCAL_TEST_PATCH_FIELDS = frozenset(
-    {"test_patch_file", "test_patch_sha256", "upstream_test_patch_sha256"}
+LOCAL_PATCH_FIELDS = frozenset(
+    {
+        "source_patch_file",
+        "source_patch_sha256",
+        "test_patch_file",
+        "test_patch_sha256",
+        "upstream_test_patch_sha256",
+    }
 )
 
 
@@ -104,35 +110,66 @@ def _resolve_local_test_patches(
         if not isinstance(fixture, dict) or "test_patch_file" not in fixture:
             continue
         task_id = task["id"]
-        raw_path = fixture["test_patch_file"]
-        if not isinstance(raw_path, str) or not raw_path:
-            raise ValueError(f"{task_id}: test_patch_file must be a relative path")
-        relative = Path(raw_path)
-        if relative.is_absolute():
-            raise ValueError(f"{task_id}: test_patch_file must be a relative path")
         origin = origins[task_id]
         root = origin.parent.resolve()
-        unresolved_patch = root / relative
-        if unresolved_patch.is_symlink():
-            raise ValueError(f"{task_id}: test_patch_file must not be a symlink")
-        patch_path = unresolved_patch.resolve()
-        try:
-            patch_path.relative_to(root)
-        except ValueError as exc:
-            raise ValueError(
-                f"{task_id}: test_patch_file escapes manifest directory"
-            ) from exc
-        if not patch_path.is_file():
-            raise ValueError(f"{task_id}: local test patch not found: {relative}")
-        if not fixture.get("upstream_test_patch_sha256"):
+        fixture_type = fixture.get("type", "swebench_lite")
+        patch_fields = ["test_patch_file"]
+        if fixture_type == "local_artifact":
+            patch_fields.insert(0, "source_patch_file")
+        for patch_field in patch_fields:
+            raw_path = fixture.get(patch_field)
+            if not isinstance(raw_path, str) or not raw_path:
+                raise ValueError(
+                    f"{task_id}: {patch_field} must be a relative path"
+                )
+            relative = Path(raw_path)
+            if relative.is_absolute():
+                raise ValueError(
+                    f"{task_id}: {patch_field} must be a relative path"
+                )
+            unresolved_patch = root / relative
+            if unresolved_patch.is_symlink():
+                raise ValueError(
+                    f"{task_id}: {patch_field} must not be a symlink"
+                )
+            patch_path = unresolved_patch.resolve()
+            try:
+                patch_path.relative_to(root)
+            except ValueError as exc:
+                raise ValueError(
+                    f"{task_id}: {patch_field} escapes manifest directory"
+                ) from exc
+            if not patch_path.is_file():
+                raise ValueError(
+                    f"{task_id}: local patch not found for {patch_field}: {relative}"
+                )
+            fixture[patch_field] = str(patch_path)
+            if patch_path not in inputs:
+                inputs.append(patch_path)
+        if fixture_type != "local_artifact" and not fixture.get(
+            "upstream_test_patch_sha256"
+        ):
             raise ValueError(
                 f"{task_id}: local test patch requires upstream_test_patch_sha256"
             )
+        if fixture_type == "local_artifact" and not fixture.get(
+            "source_patch_sha256"
+        ):
+            raise ValueError(
+                f"{task_id}: local source patch requires source_patch_sha256"
+            )
         if not fixture.get("test_patch_sha256"):
             raise ValueError(f"{task_id}: local test patch requires test_patch_sha256")
-        fixture["test_patch_file"] = str(patch_path)
-        if patch_path not in inputs:
-            inputs.append(patch_path)
+
+
+def _local_artifact_task_ids(tasks: list[dict[str, Any]]) -> list[str]:
+    """Return tasks whose external patches lack a real-model OS sandbox."""
+    return [
+        str(task.get("id", "<unknown>"))
+        for task in tasks
+        if isinstance(task.get("fixture"), dict)
+        and task["fixture"].get("type") == "local_artifact"
+    ]
 
 
 def suite_schema_default(path: Path) -> int:
@@ -258,7 +295,7 @@ def _load_task_bundle(
         if not isinstance(fixture_overrides, dict):
             raise ValueError(f"{replacement_id}: fixture_overrides must be an object")
         unsupported_fixture = sorted(
-            set(fixture_overrides) - LOCAL_TEST_PATCH_FIELDS
+            set(fixture_overrides) - LOCAL_PATCH_FIELDS
         )
         if unsupported_fixture:
             raise ValueError(
@@ -813,7 +850,30 @@ def _fetch_fixture(task: dict[str, Any], cache: RepoCache | None = None) -> Fixt
         if cache is None:
             raise ValueError("upstream_commit requires a RepoCache")
         return _fetch_upstream_commit(task, cache)
+    if fx_type == "local_artifact":
+        return _fetch_local_artifact(task)
     return _fetch_swebench(task)
+
+
+def _fetch_local_artifact(task: dict[str, Any]) -> FixtureMaterial:
+    """Load fake-calibration patches kept outside the baseline Git repository."""
+    fixture = task["fixture"]
+    source_patch = Path(str(fixture["source_patch_file"])).read_text()
+    test_patch = Path(str(fixture["test_patch_file"])).read_text()
+    if _sha256(source_patch) != fixture.get("source_patch_sha256", ""):
+        raise RuntimeError(
+            f"{task['id']}: source patch digest mismatch (local_artifact)"
+        )
+    if _sha256(test_patch) != fixture.get("test_patch_sha256", ""):
+        raise RuntimeError(
+            f"{task['id']}: test patch digest mismatch (local_artifact)"
+        )
+    statement = fixture.get("agent_statement") or task.get("source_statement", "")
+    return FixtureMaterial(
+        test_patch=test_patch,
+        source_patch=source_patch,
+        agent_statement=statement,
+    )
 
 
 def _fetch_swebench(task: dict[str, Any]) -> FixtureMaterial:
@@ -2067,6 +2127,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     if violations:
         print(task_contract.format_violations(violations))
+        return 1
+
+    local_artifact_ids = _local_artifact_task_ids(tasks)
+    if args.execute and local_artifact_ids:
+        print(
+            "--execute blocks local_artifact fixtures until evaluator artifacts "
+            "have OS-level isolation; use the offline fake calibration only. "
+            f"Tasks: {', '.join(local_artifact_ids)}"
+        )
         return 1
 
     # Sealed protocol guard: verify task content matches pre-registered digest.

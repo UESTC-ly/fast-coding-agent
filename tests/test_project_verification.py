@@ -88,6 +88,88 @@ def test_failed_check_preserves_bounded_diagnostic(tmp_path: Path) -> None:
     assert len(result.checks[0].stdout) < 3000
 
 
+def test_passing_check_that_mutates_candidate_is_verification_error(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("VALUE = 1\n")
+    _write_config(
+        repo,
+        _config(
+            [
+                "python",
+                "-c",
+                "from pathlib import Path; "
+                "p=Path('app.py'); p.write_text('VALUE = 2'); p.chmod(0o777); "
+                "d=Path('node_modules'); d.mkdir(); "
+                "(d / 'generated.js').write_text('generated')",
+            ]
+        ),
+    )
+
+    with WorktreeWorkspace(repo, use_git=False) as workspace:
+        candidate_mode = (workspace.root / "app.py").stat().st_mode
+        result = verify_project_candidate(
+            repo, workspace, frozenset({"app.py"})
+        )
+        assert (workspace.root / "app.py").read_text() == "VALUE = 1\n"
+        assert (workspace.root / "app.py").stat().st_mode == candidate_mode
+        assert not (workspace.root / "node_modules").exists()
+
+    assert result.status == "verification_error"
+    assert result.checks[0].status == "passed"
+    assert "modified candidate state" in result.diagnostic
+    assert "app.py" in result.diagnostic
+    assert "node_modules" in result.diagnostic
+
+
+def test_check_mutation_is_rejected_before_a_later_check_can_rely_on_it(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("VALUE = 1\n")
+    _write_config(
+        repo,
+        (
+            "version = 1\n"
+            "[[checks]]\nname='mutator'\npaths=['app.py']\n"
+            "command=['python','-c',"
+            '"from pathlib import Path; Path(\'app.py\').write_text(\'VALUE = 2\')"]\n'
+            "timeout=30\n"
+            "[[checks]]\nname='would-pass-after-mutation'\npaths=['app.py']\n"
+            "command=['python','-c','import app; assert app.VALUE == 2']\n"
+            "timeout=30\n"
+        ),
+    )
+
+    with WorktreeWorkspace(repo, use_git=False) as workspace:
+        result = verify_project_candidate(
+            repo, workspace, frozenset({"app.py"})
+        )
+
+    assert result.status == "verification_error"
+    assert [check.name for check in result.checks] == ["mutator"]
+
+
+def test_runner_cache_side_effects_are_allowed_and_discarded(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("VALUE = 1\n")
+    _write_config(repo, _config(["python", "-c", "import app; assert app.VALUE == 1"]))
+
+    with WorktreeWorkspace(repo, use_git=False) as workspace:
+        result = verify_project_candidate(
+            repo, workspace, frozenset({"app.py"})
+        )
+        assert not (workspace.root / "__pycache__").exists()
+
+    assert result.status == "verified"
+
+
 @pytest.mark.parametrize(
     ("body", "message"),
     [

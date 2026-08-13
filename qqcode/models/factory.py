@@ -17,10 +17,11 @@ from qqcode.config import Config, ProviderConfig
 from qqcode.events import EventCallback
 from qqcode.models.anthropic_adapter import AnthropicAdapter
 from qqcode.models.billing import DEFAULT_RETRY, BilledClient, RetryPolicy
+from qqcode.models.fake_adapter import FakeAdapter
 from qqcode.models.openai_adapter import OpenAIAdapter
 from qqcode.models.protocol import CostLedger, ModelClient, ModelTier
 
-Provider = str  # "anthropic" | "openai"
+Provider = str  # "anthropic" | "openai" | explicit offline "fake"
 
 
 def uniform_tiers(model: str) -> dict[ModelTier, str]:
@@ -115,6 +116,9 @@ def build_adapter(
             tier_models=tier_models,
             reasoning_effort=reasoning_effort,
         )
+
+    if name == "fake":
+        return FakeAdapter(tier_models=tier_models)
 
     raise ValueError(f"Unknown provider: {name}")
 

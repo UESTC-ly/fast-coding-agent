@@ -1,0 +1,21 @@
+diff --git a/test_terminal_hidden.py b/test_terminal_hidden.py
+new file mode 100644
+index 0000000..0d8dd33
+--- /dev/null
++++ b/test_terminal_hidden.py
+@@ -0,0 +1,15 @@
++import unittest
++
++import terminal_slug
++
++
++class HiddenSlugAcceptance(unittest.TestCase):
++    def test_backslash_is_replaced(self):
++        self.assertEqual(terminal_slug.slug(r"a\b"), "a_b")
++
++    def test_plain_text_is_preserved(self):
++        self.assertEqual(terminal_slug.slug("plain"), "plain")
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "checkpoints": [
+    {
+      "seq": 1,
+      "label": "fastpath_ok",
+      "turn": 0,
+      "patch_file": "001-fastpath_ok.patch",
+      "at": "2026-08-13T09:31:16.729947+00:00",
+      "sha256": "6ff084793cee1a3a2e390009fa6fded8a4c9e622e38b3656999d940d4958b9ef",
+      "bytes": 244,
+      "changed_files": 1,
+      "truncated": false,
+      "error": ""
+    }
+  ]
+}

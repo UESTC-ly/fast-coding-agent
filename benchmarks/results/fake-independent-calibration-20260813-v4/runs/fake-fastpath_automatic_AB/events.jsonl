@@ -1,0 +1,5 @@
+{"schema_version": 1, "seq": 1, "kind": "status", "turn": 0, "tool": "", "detail": "preparing fake · fake-model", "is_error": false, "meta": {"phase": "setup", "provider": "fake", "model": "fake-model"}, "at": "2026-08-13T09:31:16.662554+00:00"}
+{"schema_version": 1, "seq": 2, "kind": "status", "turn": 0, "tool": "", "detail": "routing · inspecting request", "is_error": false, "meta": {"phase": "routing"}, "at": "2026-08-13T09:31:16.664231+00:00"}
+{"schema_version": 1, "seq": 3, "kind": "status", "turn": 0, "tool": "", "detail": "routing · waiting for L1 classifier", "is_error": false, "meta": {"phase": "routing"}, "at": "2026-08-13T09:31:16.664401+00:00"}
+{"schema_version": 1, "seq": 4, "kind": "status", "turn": 0, "tool": "", "detail": "starting FastPath", "is_error": false, "meta": {"phase": "fastpath"}, "at": "2026-08-13T09:31:16.664852+00:00"}
+{"schema_version": 1, "seq": 5, "kind": "status", "turn": 0, "tool": "", "detail": "verified and ready for review", "is_error": false, "meta": {"phase": "verification", "status": "verified"}, "at": "2026-08-13T09:31:16.729706+00:00"}

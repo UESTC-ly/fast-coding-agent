@@ -1,5 +1,13 @@
 # Fake Provider 验证完成报告
 
+> **Superseded note (2026-08-12):** This report describes the original
+> synthetic-`RunRecord` validation only. It did not execute `run_experiment`,
+> `_run_one`, model routing, fixture preflight, candidate evidence, or hidden
+> acceptance. The real offline calibration is now documented in
+> `docs/FAKE_PROVIDER_VALIDATION.md` and implemented by
+> `python -m benchmarks.fake_calibration`. The current receipt-backed result is
+> `docs/FAKE_CALIBRATION_20260813_V4.md`.
+
 **日期**：2026-08-12  
 **分支**：`feature/cli-enhancement`  
 **任务**：实现零成本端到端流程验证

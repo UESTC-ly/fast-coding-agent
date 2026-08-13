@@ -1,0 +1,8 @@
+diff --git a/fallback_label.py b/fallback_label.py
+index c48a6c4..662cad2 100644
+--- a/fallback_label.py
++++ b/fallback_label.py
+@@ -1,2 +1,2 @@
+ def label(value: str) -> str:
+-    return value
++    return value.lower().replace(" ", "-")

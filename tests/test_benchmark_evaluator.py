@@ -1372,6 +1372,100 @@ class TestLocalSWEbenchTestPatch:
             bench._fetch_swebench(task)
 
 
+class TestLocalArtifactFixture:
+    def test_loads_external_source_and_hidden_test_patches(
+        self, tmp_path: Path
+    ) -> None:
+        source_patch = "external source patch\n"
+        test_patch = "external hidden test patch\n"
+        source_file = tmp_path / "source.patch"
+        test_file = tmp_path / "hidden.patch"
+        source_file.write_text(source_patch)
+        test_file.write_text(test_patch)
+        task = {
+            "id": "local-artifact",
+            "source_statement": "change the documented behavior",
+            "fixture": {
+                "type": "local_artifact",
+                "source_patch_file": str(source_file),
+                "test_patch_file": str(test_file),
+                "source_patch_sha256": bench._sha256(source_patch),
+                "test_patch_sha256": bench._sha256(test_patch),
+            },
+        }
+
+        material = bench._fetch_fixture(task)
+
+        assert material.source_patch == source_patch
+        assert material.test_patch == test_patch
+        assert material.agent_statement == "change the documented behavior"
+
+    def test_rejects_external_artifact_drift(self, tmp_path: Path) -> None:
+        source_file = tmp_path / "source.patch"
+        test_file = tmp_path / "hidden.patch"
+        source_file.write_text("changed source\n")
+        test_file.write_text("changed hidden\n")
+        task = {
+            "id": "local-artifact",
+            "fixture": {
+                "type": "local_artifact",
+                "source_patch_file": str(source_file),
+                "test_patch_file": str(test_file),
+                "source_patch_sha256": bench._sha256("expected source\n"),
+                "test_patch_sha256": bench._sha256("expected hidden\n"),
+            },
+        }
+
+        with pytest.raises(RuntimeError, match="source patch digest mismatch"):
+            bench._fetch_fixture(task)
+
+    def test_live_benchmark_refuses_local_artifact_before_model_setup(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        (artifacts / "source.patch").write_text("source\n")
+        (artifacts / "hidden.patch").write_text("hidden\n")
+        manifest = tmp_path / "suite.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "tasks": [
+                        {
+                            "id": "local-artifact",
+                            "category": "simple",
+                            "fixture": {
+                                "type": "local_artifact",
+                                "source_patch_file": "artifacts/source.patch",
+                                "test_patch_file": "artifacts/hidden.patch",
+                                "source_patch_sha256": "source-hash",
+                                "test_patch_sha256": "hidden-hash",
+                            },
+                        }
+                    ],
+                }
+            )
+        )
+
+        exit_code = bench.main(
+            [
+                "--execute",
+                "--provider",
+                "openai",
+                "--model",
+                "gpt-5.6-terra",
+                "--effort",
+                "medium",
+                "--tasks-file",
+                str(manifest),
+            ]
+        )
+
+        assert exit_code == 1
+        assert "blocks local_artifact fixtures" in capsys.readouterr().out
+
+
 class TestTraceDiagnostics:
     def test_success_summary_is_not_mislabeled_as_an_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

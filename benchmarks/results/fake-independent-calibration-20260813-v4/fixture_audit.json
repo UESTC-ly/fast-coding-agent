@@ -1,0 +1,56 @@
+{
+  "fake-fastpath": {
+    "baseline": {
+      "public": false,
+      "hidden": false
+    },
+    "reference": {
+      "public": true,
+      "hidden": true
+    },
+    "public_only_mutant": {
+      "public": true,
+      "hidden": false
+    },
+    "hidden_only_mutant": {
+      "public": false,
+      "hidden": true
+    }
+  },
+  "fake-direct-full": {
+    "baseline": {
+      "public": false,
+      "hidden": false
+    },
+    "reference": {
+      "public": true,
+      "hidden": true
+    },
+    "public_only_mutant": {
+      "public": true,
+      "hidden": false
+    },
+    "hidden_only_mutant": {
+      "public": false,
+      "hidden": true
+    }
+  },
+  "fake-check-fail": {
+    "baseline": {
+      "public": false,
+      "hidden": false
+    },
+    "reference": {
+      "public": true,
+      "hidden": true
+    },
+    "public_only_mutant": {
+      "public": true,
+      "hidden": false
+    },
+    "hidden_only_mutant": {
+      "public": false,
+      "hidden": true
+    }
+  }
+}

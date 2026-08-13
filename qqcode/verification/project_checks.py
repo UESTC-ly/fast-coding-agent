@@ -7,14 +7,17 @@ shadow workspace, and returns bounded diagnostics for escalation.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import stat
 import time
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 from qqcode.workspace.protocol import Workspace
+from qqcode.workspace.worktree import WorktreeWorkspace
 
 MAX_CHECK_TIMEOUT = 120.0
 MAX_OUTPUT_CHARS = 2400
@@ -23,6 +26,9 @@ _DOC_SUFFIXES = frozenset({".md", ".mdx", ".rst", ".txt", ".adoc"})
 _SHELL_TOKENS = frozenset({"|", ">", ">>", "<", ";", "&&", "||"})
 _SECRET_RE = re.compile(
     r"(?i)(api[_ -]?key|token|secret|password|credential)(\s*[:=]\s*)[^\s,;]+"
+)
+_RUNNER_ARTIFACTS = frozenset(
+    {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
 )
 
 
@@ -112,6 +118,46 @@ def verification_capability(repo: Path, changed_files: frozenset[str]) -> str:
     return "verification_unavailable"
 
 
+def _candidate_fingerprint(root: Path) -> dict[str, tuple[str, int, str]]:
+    """Fingerprint semantic state while ignoring disposable runner caches."""
+    fingerprint: dict[str, tuple[str, int, str]] = {}
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if ".git" in relative.parts or any(
+            part in _RUNNER_ARTIFACTS for part in relative.parts
+        ):
+            continue
+        if path.suffix == ".pyc":
+            continue
+        metadata = path.lstat()
+        mode = stat.S_IMODE(metadata.st_mode)
+        if path.is_symlink():
+            kind = "symlink"
+            content = os.readlink(path)
+        elif path.is_dir():
+            kind = "directory"
+            content = ""
+        elif path.is_file():
+            kind = "file"
+            content = hashlib.sha256(path.read_bytes()).hexdigest()
+        else:
+            kind = f"special:{stat.S_IFMT(metadata.st_mode)}"
+            content = ""
+        fingerprint[relative.as_posix()] = (kind, mode, content)
+    return fingerprint
+
+
+def _fingerprint_changes(
+    before: dict[str, tuple[str, int, str]],
+    after: dict[str, tuple[str, int, str]],
+) -> list[str]:
+    return sorted(
+        path
+        for path in before.keys() | after.keys()
+        if before.get(path) != after.get(path)
+    )
+
+
 def verify_project_candidate(
     source_repo: Path,
     workspace: Workspace,
@@ -133,46 +179,113 @@ def verify_project_candidate(
         )
 
     results: list[CheckResult] = []
-    for check in applicable:
-        started = time.monotonic()
-        env = _verification_env(source_repo)
-        try:
-            exit_code, stdout, stderr = workspace.run_command(
-                list(check.command), timeout=check.timeout, env=env
-            )
-            duration_ms = int(max(0.0, time.monotonic() - started) * 1000)
-            result = CheckResult(
-                name=check.name,
-                argv=check.command,
-                status=("passed" if exit_code == 0 else "error" if exit_code == 127 else "failed"),
-                exit_code=exit_code,
-                stdout=_sanitize_output(stdout),
-                stderr=_sanitize_output(stderr),
-                duration_ms=duration_ms,
-            )
-        except TimeoutError as exc:
-            result = CheckResult(
-                name=check.name,
-                argv=check.command,
-                status="timeout",
-                exit_code=None,
-                stderr=_sanitize_output(str(exc)),
-                timed_out=True,
-                duration_ms=int(max(0.0, time.monotonic() - started) * 1000),
-            )
-        except (FileNotFoundError, PermissionError, OSError) as exc:
-            result = CheckResult(
-                name=check.name,
-                argv=check.command,
-                status="error",
-                exit_code=None,
-                stderr=_sanitize_output(f"{type(exc).__name__}: {exc}"),
-                duration_ms=int(max(0.0, time.monotonic() - started) * 1000),
-            )
-        results.append(result)
-        if result.status != "passed":
-            status = "failed" if result.status == "failed" else "verification_error"
-            return VerificationResult(status=status, checks=tuple(results))
+    try:
+        verification_workspace = WorktreeWorkspace(
+            Path(workspace.root),
+            use_git=False,
+            copy_ignore_patterns=(".git",),
+        )
+    except (OSError, PermissionError) as exc:
+        return VerificationResult(
+            status="verification_error",
+            diagnostic=f"cannot isolate project check: {type(exc).__name__}: {exc}",
+        )
+
+    with verification_workspace:
+        for check in applicable:
+            try:
+                before_check = _candidate_fingerprint(
+                    verification_workspace.root
+                )
+            except OSError as exc:
+                return VerificationResult(
+                    status="verification_error",
+                    checks=tuple(results),
+                    diagnostic=(
+                        "cannot fingerprint project check workspace: "
+                        f"{type(exc).__name__}: {exc}"
+                    ),
+                )
+            started = time.monotonic()
+            env = _verification_env(source_repo)
+            try:
+                exit_code, stdout, stderr = verification_workspace.run_command(
+                    list(check.command), timeout=check.timeout, env=env
+                )
+                duration_ms = int(max(0.0, time.monotonic() - started) * 1000)
+                result = CheckResult(
+                    name=check.name,
+                    argv=check.command,
+                    status=(
+                        "passed"
+                        if exit_code == 0
+                        else "error"
+                        if exit_code == 127
+                        else "failed"
+                    ),
+                    exit_code=exit_code,
+                    stdout=_sanitize_output(stdout),
+                    stderr=_sanitize_output(stderr),
+                    duration_ms=duration_ms,
+                )
+            except TimeoutError as exc:
+                result = CheckResult(
+                    name=check.name,
+                    argv=check.command,
+                    status="timeout",
+                    exit_code=None,
+                    stderr=_sanitize_output(str(exc)),
+                    timed_out=True,
+                    duration_ms=int(
+                        max(0.0, time.monotonic() - started) * 1000
+                    ),
+                )
+            except (FileNotFoundError, PermissionError, OSError) as exc:
+                result = CheckResult(
+                    name=check.name,
+                    argv=check.command,
+                    status="error",
+                    exit_code=None,
+                    stderr=_sanitize_output(
+                        f"{type(exc).__name__}: {exc}"
+                    ),
+                    duration_ms=int(
+                        max(0.0, time.monotonic() - started) * 1000
+                    ),
+                )
+            results.append(result)
+            try:
+                mutations = _fingerprint_changes(
+                    before_check,
+                    _candidate_fingerprint(verification_workspace.root),
+                )
+            except OSError as exc:
+                return VerificationResult(
+                    status="verification_error",
+                    checks=tuple(results),
+                    diagnostic=(
+                        "cannot fingerprint project check workspace: "
+                        f"{type(exc).__name__}: {exc}"
+                    ),
+                )
+            if mutations:
+                paths = ", ".join(mutations[:20])
+                suffix = " ..." if len(mutations) > 20 else ""
+                return VerificationResult(
+                    status="verification_error",
+                    checks=tuple(results),
+                    diagnostic=(
+                        "project check modified candidate state: "
+                        f"{paths}{suffix}"
+                    ),
+                )
+            if result.status != "passed":
+                status = (
+                    "failed"
+                    if result.status == "failed"
+                    else "verification_error"
+                )
+                return VerificationResult(status=status, checks=tuple(results))
 
     return VerificationResult(status="verified", checks=tuple(results))
 

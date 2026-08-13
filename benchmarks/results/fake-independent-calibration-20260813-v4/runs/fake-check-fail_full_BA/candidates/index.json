@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "checkpoints": [
+    {
+      "seq": 1,
+      "label": "turn-1",
+      "turn": 1,
+      "patch_file": "001-turn-1.patch",
+      "at": "2026-08-13T09:31:17.667672+00:00",
+      "sha256": "aac36118d1c8946a9be0720c16d643a80a35944507e62a0f78fa2d1956419c11",
+      "bytes": 238,
+      "changed_files": 1,
+      "truncated": false,
+      "error": ""
+    },
+    {
+      "seq": 2,
+      "label": "turn-2",
+      "turn": 2,
+      "patch_file": "002-turn-2.patch",
+      "at": "2026-08-13T09:31:17.692774+00:00",
+      "sha256": "aac36118d1c8946a9be0720c16d643a80a35944507e62a0f78fa2d1956419c11",
+      "bytes": 238,
+      "changed_files": 1,
+      "truncated": false,
+      "error": ""
+    },
+    {
+      "seq": 3,
+      "label": "fullagent_explicit",
+      "turn": 2,
+      "patch_file": "003-fullagent_explicit.patch",
+      "at": "2026-08-13T09:31:17.718530+00:00",
+      "sha256": "aac36118d1c8946a9be0720c16d643a80a35944507e62a0f78fa2d1956419c11",
+      "bytes": 238,
+      "changed_files": 1,
+      "truncated": false,
+      "error": ""
+    }
+  ]
+}

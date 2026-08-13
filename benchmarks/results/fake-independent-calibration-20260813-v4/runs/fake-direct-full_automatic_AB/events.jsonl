@@ -1,0 +1,9 @@
+{"schema_version": 1, "seq": 1, "kind": "status", "turn": 0, "tool": "", "detail": "preparing fake · fake-model", "is_error": false, "meta": {"phase": "setup", "provider": "fake", "model": "fake-model"}, "at": "2026-08-13T09:31:17.133529+00:00"}
+{"schema_version": 1, "seq": 2, "kind": "status", "turn": 0, "tool": "", "detail": "routing · inspecting request", "is_error": false, "meta": {"phase": "routing"}, "at": "2026-08-13T09:31:17.134995+00:00"}
+{"schema_version": 1, "seq": 3, "kind": "status", "turn": 0, "tool": "", "detail": "routing · waiting for L1 classifier", "is_error": false, "meta": {"phase": "routing"}, "at": "2026-08-13T09:31:17.135138+00:00"}
+{"schema_version": 1, "seq": 4, "kind": "status", "turn": 0, "tool": "", "detail": "starting Full Agent", "is_error": false, "meta": {"phase": "fullagent", "verification": "not_required"}, "at": "2026-08-13T09:31:17.135301+00:00"}
+{"schema_version": 1, "seq": 5, "kind": "turn_start", "turn": 1, "tool": "", "detail": "", "is_error": false, "meta": {}, "at": "2026-08-13T09:31:17.171325+00:00"}
+{"schema_version": 1, "seq": 6, "kind": "tool_start", "turn": 1, "tool": "edit_file", "detail": "direct_identifier.py", "is_error": false, "meta": {}, "at": "2026-08-13T09:31:17.171711+00:00"}
+{"schema_version": 1, "seq": 7, "kind": "tool_end", "turn": 1, "tool": "edit_file", "detail": "direct_identifier.py", "is_error": false, "meta": {}, "at": "2026-08-13T09:31:17.172132+00:00"}
+{"schema_version": 1, "seq": 8, "kind": "turn_start", "turn": 2, "tool": "", "detail": "", "is_error": false, "meta": {}, "at": "2026-08-13T09:31:17.172435+00:00"}
+{"schema_version": 1, "seq": 9, "kind": "finish", "turn": 2, "tool": "", "detail": "deterministic fake edit complete", "is_error": false, "meta": {"reason": "explicit"}, "at": "2026-08-13T09:31:17.198399+00:00"}

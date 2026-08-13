@@ -1,0 +1,21 @@
+diff --git a/test_direct_hidden.py b/test_direct_hidden.py
+new file mode 100644
+index 0000000..fc7aaef
+--- /dev/null
++++ b/test_direct_hidden.py
+@@ -0,0 +1,15 @@
++import unittest
++
++import direct_identifier
++
++
++class HiddenIdentifierAcceptance(unittest.TestCase):
++    def test_colon_is_replaced(self):
++        self.assertEqual(direct_identifier.identifier("a:b"), "a_b")
++
++    def test_plain_text_is_preserved(self):
++        self.assertEqual(direct_identifier.identifier("plain"), "plain")
++
++
++if __name__ == "__main__":
++    unittest.main()

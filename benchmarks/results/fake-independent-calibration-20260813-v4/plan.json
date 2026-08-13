@@ -1,0 +1,75 @@
+{
+  "plan": {
+    "schema_version": 1,
+    "config_hash": "40a82209759032b9",
+    "suite": {
+      "path": "/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/fake-independent-calibration-20260813-v4/fake_suite.json",
+      "file_sha256": "da9b22e7853573822c84d625633ca916a947052fe70bd676cf8590190c130939",
+      "unsealed": true,
+      "sealed_manifest_sha256": "",
+      "sealed_manifest_file_sha256": "",
+      "task_inputs": [
+        {
+          "path": "/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/fake-independent-calibration-20260813-v4/fake_suite.json",
+          "sha256": "da9b22e7853573822c84d625633ca916a947052fe70bd676cf8590190c130939"
+        },
+        {
+          "path": "/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/fake-independent-calibration-20260813-v4/artifacts/fake-fastpath.reference.patch",
+          "sha256": "6ff084793cee1a3a2e390009fa6fded8a4c9e622e38b3656999d940d4958b9ef"
+        },
+        {
+          "path": "/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/fake-independent-calibration-20260813-v4/artifacts/fake-fastpath.hidden.patch",
+          "sha256": "fd4af20f9720fb882dcf55de280b9ad33a01bbf675a753452272a29e93b99697"
+        },
+        {
+          "path": "/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/fake-independent-calibration-20260813-v4/artifacts/fake-direct-full.reference.patch",
+          "sha256": "3eeb58769a4473a99fcef9d90fdc478ba697d0af2efccbdaaf042c92544e6141"
+        },
+        {
+          "path": "/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/fake-independent-calibration-20260813-v4/artifacts/fake-direct-full.hidden.patch",
+          "sha256": "d6436aa7e9355f1f36fe2e420200943e48dd0c64299dace74e089eb1cc14e477"
+        },
+        {
+          "path": "/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/fake-independent-calibration-20260813-v4/artifacts/fake-check-fail.reference.patch",
+          "sha256": "aac36118d1c8946a9be0720c16d643a80a35944507e62a0f78fa2d1956419c11"
+        },
+        {
+          "path": "/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/fake-independent-calibration-20260813-v4/artifacts/fake-check-fail.hidden.patch",
+          "sha256": "1b71fde55d80af76dbf0b9b29fd88cc9492f4b3485448a676a5fdc67216e6a46"
+        }
+      ],
+      "seal_approved": false,
+      "formal_eligible": false
+    },
+    "schedule": [
+      {
+        "task_id": "fake-fastpath",
+        "difficulty": "simple",
+        "order": "AB",
+        "arms": [
+          "automatic",
+          "forced_full"
+        ]
+      },
+      {
+        "task_id": "fake-direct-full",
+        "difficulty": "medium",
+        "order": "AB",
+        "arms": [
+          "automatic",
+          "forced_full"
+        ]
+      },
+      {
+        "task_id": "fake-check-fail",
+        "difficulty": "medium",
+        "order": "BA",
+        "arms": [
+          "automatic",
+          "forced_full"
+        ]
+      }
+    ]
+  },
+  "plan_sha256": "bf831e1873b4499b8016184c4b6dd1716b390ba344f20b8997d6f006d2aa2272"
+}

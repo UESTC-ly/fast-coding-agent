@@ -1,0 +1,122 @@
+{
+  "schema_version": 2,
+  "lifecycle": {
+    "status": "active"
+  },
+  "tasks": [
+    {
+      "id": "fake-fastpath",
+      "category": "simple",
+      "difficulty": "simple",
+      "calibration": true,
+      "repository_url": "/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/fake-independent-calibration-20260813-v4/fixture-source",
+      "base_commit": "e9859a53c93b7cf0d275ebc916a97446bd984bc2",
+      "source_statement": "Update slug() so it replaces forward slashes and backslashes with underscores while preserving all other characters. QQCODE_FAKE_TASK={\"fastpath_new_string\":\"return value.replace(\\\"/\\\", \\\"_\\\").replace(\\\"\\\\\\\\\\\", \\\"_\\\")\",\"new_string\":\"return value.replace(\\\"/\\\", \\\"_\\\").replace(\\\"\\\\\\\\\\\", \\\"_\\\")\",\"old_string\":\"return value\",\"path\":\"terminal_slug.py\",\"scenario\":\"fastpath\"}",
+      "allowed_paths": [
+        "terminal_slug.py"
+      ],
+      "acceptance_command": [
+        "{python}",
+        "-B",
+        "-m",
+        "unittest",
+        "-q",
+        "test_terminal_hidden.py"
+      ],
+      "baseline_behavior": "slug() preserves both slash forms",
+      "target_behavior": "slug() replaces both slash forms with underscores",
+      "success_criteria": [
+        "forward slashes are replaced with underscores",
+        "backslashes are replaced with underscores",
+        "plain text remains unchanged"
+      ],
+      "fixture": {
+        "type": "local_artifact",
+        "source_patch_file": "artifacts/fake-fastpath.reference.patch",
+        "test_patch_file": "artifacts/fake-fastpath.hidden.patch",
+        "agent_statement": "Update slug() so it replaces forward slashes and backslashes with underscores while preserving all other characters. QQCODE_FAKE_TASK={\"fastpath_new_string\":\"return value.replace(\\\"/\\\", \\\"_\\\").replace(\\\"\\\\\\\\\\\", \\\"_\\\")\",\"new_string\":\"return value.replace(\\\"/\\\", \\\"_\\\").replace(\\\"\\\\\\\\\\\", \\\"_\\\")\",\"old_string\":\"return value\",\"path\":\"terminal_slug.py\",\"scenario\":\"fastpath\"}",
+        "source_patch_sha256": "6ff084793cee1a3a2e390009fa6fded8a4c9e622e38b3656999d940d4958b9ef",
+        "test_patch_sha256": "fd4af20f9720fb882dcf55de280b9ad33a01bbf675a753452272a29e93b99697",
+        "baseline_failure_pattern": "FAILED",
+        "runtime_key": "fake-calibration",
+        "runtime_packages": []
+      }
+    },
+    {
+      "id": "fake-direct-full",
+      "category": "medium",
+      "difficulty": "medium",
+      "calibration": true,
+      "repository_url": "/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/fake-independent-calibration-20260813-v4/fixture-source",
+      "base_commit": "e9859a53c93b7cf0d275ebc916a97446bd984bc2",
+      "source_statement": "Update identifier() so it strips outer whitespace and replaces colons with underscores while preserving other characters. QQCODE_FAKE_TASK={\"fastpath_new_string\":\"return value.strip().replace(\\\":\\\", \\\"_\\\")\",\"new_string\":\"return value.strip().replace(\\\":\\\", \\\"_\\\")\",\"old_string\":\"return value\",\"path\":\"direct_identifier.py\",\"scenario\":\"direct_full\"}",
+      "allowed_paths": [
+        "direct_identifier.py"
+      ],
+      "acceptance_command": [
+        "{python}",
+        "-B",
+        "-m",
+        "unittest",
+        "-q",
+        "test_direct_hidden.py"
+      ],
+      "baseline_behavior": "identifier() preserves outer spaces and colons",
+      "target_behavior": "identifier() strips outer spaces and replaces colons",
+      "success_criteria": [
+        "leading and trailing whitespace is removed",
+        "colons are replaced with underscores",
+        "plain identifiers remain unchanged"
+      ],
+      "fixture": {
+        "type": "local_artifact",
+        "source_patch_file": "artifacts/fake-direct-full.reference.patch",
+        "test_patch_file": "artifacts/fake-direct-full.hidden.patch",
+        "agent_statement": "Update identifier() so it strips outer whitespace and replaces colons with underscores while preserving other characters. QQCODE_FAKE_TASK={\"fastpath_new_string\":\"return value.strip().replace(\\\":\\\", \\\"_\\\")\",\"new_string\":\"return value.strip().replace(\\\":\\\", \\\"_\\\")\",\"old_string\":\"return value\",\"path\":\"direct_identifier.py\",\"scenario\":\"direct_full\"}",
+        "source_patch_sha256": "3eeb58769a4473a99fcef9d90fdc478ba697d0af2efccbdaaf042c92544e6141",
+        "test_patch_sha256": "d6436aa7e9355f1f36fe2e420200943e48dd0c64299dace74e089eb1cc14e477",
+        "baseline_failure_pattern": "FAILED",
+        "runtime_key": "fake-calibration",
+        "runtime_packages": []
+      }
+    },
+    {
+      "id": "fake-check-fail",
+      "category": "medium",
+      "difficulty": "medium",
+      "calibration": true,
+      "repository_url": "/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/fake-independent-calibration-20260813-v4/fixture-source",
+      "base_commit": "e9859a53c93b7cf0d275ebc916a97446bd984bc2",
+      "source_statement": "Update label() so it lowercases letters and replaces spaces with hyphens while preserving other characters. QQCODE_FAKE_TASK={\"fastpath_new_string\":\"return value.replace(\\\" \\\", \\\"-\\\")\",\"new_string\":\"return value.lower().replace(\\\" \\\", \\\"-\\\")\",\"old_string\":\"return value\",\"path\":\"fallback_label.py\",\"scenario\":\"check_fail\"}",
+      "allowed_paths": [
+        "fallback_label.py"
+      ],
+      "acceptance_command": [
+        "{python}",
+        "-B",
+        "-m",
+        "unittest",
+        "-q",
+        "test_fallback_hidden.py"
+      ],
+      "baseline_behavior": "label() preserves uppercase letters and spaces",
+      "target_behavior": "label() lowercases letters and replaces spaces with hyphens",
+      "success_criteria": [
+        "uppercase letters are lowercased",
+        "spaces are replaced with hyphens",
+        "plain lowercase labels remain unchanged"
+      ],
+      "fixture": {
+        "type": "local_artifact",
+        "source_patch_file": "artifacts/fake-check-fail.reference.patch",
+        "test_patch_file": "artifacts/fake-check-fail.hidden.patch",
+        "agent_statement": "Update label() so it lowercases letters and replaces spaces with hyphens while preserving other characters. QQCODE_FAKE_TASK={\"fastpath_new_string\":\"return value.replace(\\\" \\\", \\\"-\\\")\",\"new_string\":\"return value.lower().replace(\\\" \\\", \\\"-\\\")\",\"old_string\":\"return value\",\"path\":\"fallback_label.py\",\"scenario\":\"check_fail\"}",
+        "source_patch_sha256": "aac36118d1c8946a9be0720c16d643a80a35944507e62a0f78fa2d1956419c11",
+        "test_patch_sha256": "1b71fde55d80af76dbf0b9b29fd88cc9492f4b3485448a676a5fdc67216e6a46",
+        "baseline_failure_pattern": "FAILED",
+        "runtime_key": "fake-calibration",
+        "runtime_packages": []
+      }
+    }
+  ]
+}

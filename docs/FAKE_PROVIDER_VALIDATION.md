@@ -1,113 +1,120 @@
 # Fake Provider Validation
 
-## 目的
+## Purpose
 
-零成本验证配对实验的端到端流程，确保在运行真实（昂贵）实验之前，所有组件正确协作：
-- 配置序列化和哈希
-- AB/BA 顺序分配
-- JSONL 结果保存和加载
-- 批次完整性审计
-- 三门槛统计计算
+Validate the paired experiment without credentials, network access, sealed tasks,
+or model cost. Two layers are intentionally separate:
 
-## 快速开始
+1. Synthetic receipt checks validate serialization and statistics quickly.
+2. Offline calibration executes the real product path through fixture preflight,
+   Automatic and Forced Full runs, candidate evidence, hidden acceptance, JSONL,
+   and analyze-only reporting.
+
+Neither layer estimates real model quality. Three calibration pairs are far too
+small to pass or fail the pre-registered statistical gates.
+
+## Full offline calibration
+
+Use a new or empty output directory:
 
 ```bash
-# 运行 fake provider 验证脚本
+PATH="$PWD/.venv/bin:$PATH" python -m benchmarks.fake_calibration \
+  --output-dir /tmp/qqcode-fake-calibration
+```
+
+The command creates a disposable, unsealed local Git fixture with three
+behaviorally independent source files, public checks, hidden tests, and
+reference patches. It exercises these Automatic outcomes:
+
+- FastPath completes directly.
+- The router selects FullAgent directly.
+- A FastPath candidate fails its applicable public project check, records
+  `verification_failed`, and FullAgent completes from a clean baseline.
+
+It also executes the Forced Full arm for every task. No provider SDK is created:
+`provider=fake` uses `qqcode.models.fake_adapter.FakeAdapter`, which only accepts
+an explicit `QQCODE_FAKE_TASK=` JSON directive and has no network implementation.
+
+Expected receipts include:
+
+```text
+fake_suite.json
+fixture_audit.json
+config.json
+plan.json
+preflight_receipts.jsonl
+paired_runs.jsonl
+analysis.json
+runs/*/events.jsonl
+runs/*/candidates/index.json
+```
+
+The command refuses a non-empty output directory so existing receipts cannot be
+overwritten.
+
+## Analyze-only replay
+
+```bash
+PATH="$PWD/.venv/bin:$PATH" python -m benchmarks.run_paired_experiment \
+  --suite /tmp/qqcode-fake-calibration/fake_suite.json \
+  --output-dir /tmp/qqcode-fake-calibration \
+  --provider fake \
+  --model fake-model \
+  --reasoning-effort none \
+  --order-seed 42 \
+  --allow-unsealed \
+  --analyze-only
+```
+
+This must print all three gates, including Gate 3 when the terminal FastPath
+receipt is present. `--allow-unsealed` is mandatory because this disposable
+calibration is deliberately ineligible for formal gates.
+
+## Safety boundary
+
+`local_artifact` keeps reference and hidden patches out of the baseline Git
+object database, and the fake adapter never issues shell commands. It is not an
+OS sandbox: a real model with shell access could read same-user files elsewhere
+on the host. Both paired and legacy live runners therefore fail closed when a
+non-fake provider is combined with `local_artifact`. Do not use this calibration
+suite with OpenAI or Anthropic until evaluator artifacts have OS-level
+isolation.
+
+Project checks run in a complete disposable mirror of the candidate. Normal
+runner caches are allowed and discarded. Any other path, type, content, or mode
+mutation is a `verification_error`, checked after every command, and all side
+effects are destroyed with the mirror rather than finalized as part of a
+terminal FastPath result.
+
+## Fast synthetic checks
+
+The older synthetic check remains useful, but it does not run an agent or a
+fixture:
+
+```bash
 PATH="$PWD/.venv/bin:$PATH" python benchmarks/test_fake_experiment.py
-
-# 运行对应的测试
-PATH="$PWD/.venv/bin:$PATH" pytest tests/test_fake_experiment.py -v
 ```
 
-## 验证内容
+It covers configuration hashing, AB/BA assignment, JSONL round trips, batch
+completeness, and statistics against constructed `RunRecord` objects.
 
-### 1. 配置序列化（Config Serialization）
-- **验证点**：`ExperimentConfig` 可以序列化为 JSON 并生成确定性哈希
-- **预期**：同样的配置产生相同的哈希，不同配置产生不同哈希
-- **输出示例**：`✓ Config serialization OK (hash: ad08bc32e18d0541)`
+## Automated verification
 
-### 2. 顺序分配（Order Assignment）
-- **验证点**：AB/BA 顺序分配是确定性的且平衡的
-- **预期**：给定相同的 seed，10 个任务应该分配为 5 个 AB + 5 个 BA
-- **输出示例**：`✓ Order assignment OK (AB=5, BA=5)`
-
-### 3. JSONL 序列化（JSONL Serialization）
-- **验证点**：`PairedRun` 可以保存为 JSONL 并正确加载
-- **预期**：保存和加载后数据完整性保持不变
-- **输出示例**：`✓ JSONL serialization OK (2 runs)`
-
-### 4. 批次完整性审计（Batch Completeness Audit）
-- **验证点**：`audit_batch_completeness` 可以检测缺失、额外和重复的运行
-- **预期**：10 个计划任务，10 个实际收据，无缺失/额外/重复
-- **输出示例**：`✓ Completeness audit OK: 10/10`
-
-### 5. 风险差异置信区间（Risk Difference CI）
-- **验证点**：`paired_risk_difference_ci` 计算配对风险差异和单侧 95% CI 下界
-- **测试场景**：Automatic 80% vs Forced Full 90% → RD ≈ -10pp
-- **预期**：RD 在 -15pp 到 -5pp 之间，CI 下界为负值
-- **输出示例**：`✓ Risk difference CI OK: RD=-10.0pp [95% CI lower: -31.4pp]`
-
-## 测试数据
-
-脚本使用以下 fake 数据：
-
-```python
-# 10 个任务，8 个 Automatic 成功，9 个 Forced Full 成功
-tasks = [
-    # Automatic Pass, Forced Full Pass
-    ("task-000", True, True),   # 同等好
-    ("task-001", True, True),
-    ("task-002", True, True),
-    ("task-003", True, True),
-    ("task-004", True, True),
-    ("task-005", True, True),
-    ("task-006", True, True),
-    ("task-007", True, True),
-    # Automatic Fail, Forced Full Pass (证明 Forced Full 更强)
-    ("task-008", False, True),
-    # Automatic Fail, Forced Full Fail (两者都失败)
-    ("task-009", False, False),
-]
+```bash
+PATH="$PWD/.venv/bin:$PATH" python -m pytest \
+  tests/test_fake_provider.py \
+  tests/test_fake_calibration.py \
+  tests/test_fake_experiment.py \
+  tests/test_paired_experiment.py \
+  tests/test_paired_statistics.py -q
 ```
 
-## 文件位置
+## Interpretation boundary
 
-- **验证脚本**：`benchmarks/test_fake_experiment.py`
-- **测试文件**：`tests/test_fake_experiment.py`
-- **统计模块**：`benchmarks/paired_statistics.py`
-- **实验运行器**：`benchmarks/run_paired_experiment.py`
+A successful fake calibration proves that execution and measurement plumbing are
+wired correctly. It does not prove completion-rate non-inferiority, cost savings,
+or a ≤5% terminal FastPath false-positive upper bound. Those claims require the
+pre-registered sealed suite and explicitly authorized real-model runs.
 
-## 下一步
-
-Fake provider 验证通过后，即可准备运行真实实验：
-
-1. **选择任务集**：使用密封的 v2 suite（simple 60 + medium 60）
-2. **配置实验**：设置 provider、model、reasoning_effort
-3. **运行实验**：`python benchmarks/run_paired_experiment.py ...`
-4. **分析结果**：使用 `benchmarks/paired_statistics.py` 中的三门槛测试
-
-## 成功标准
-
-脚本最后输出：
-```
-============================================================
-✓ All fake provider validations passed
-============================================================
-```
-
-## 故障排查
-
-如果验证失败：
-
-1. **检查环境**：确保虚拟环境激活且所有依赖已安装
-2. **检查测试**：运行 `pytest tests/test_paired_statistics.py -v` 确保统计模块正常
-3. **检查导入**：确保 `benchmarks/` 在 Python 路径中
-4. **检查数据**：验证 `RunRecord` 字段是否与最新的 `qqcode_benchmark.py` 一致
-
-## 设计原则
-
-1. **零成本**：不调用任何真实 LLM API
-2. **快速**：整个验证在 2 秒内完成
-3. **自包含**：可以独立运行，不依赖外部服务
-4. **确定性**：相同输入产生相同输出（除了 bootstrap CI 的随机性，但有 seed 控制）
-5. **全面**：覆盖端到端流程的所有关键组件
+The recorded 2026-08-13 v4 calibration is summarized in
+`docs/FAKE_CALIBRATION_20260813_V4.md`.

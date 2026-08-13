@@ -1,0 +1,21 @@
+diff --git a/test_fallback_hidden.py b/test_fallback_hidden.py
+new file mode 100644
+index 0000000..a417aed
+--- /dev/null
++++ b/test_fallback_hidden.py
+@@ -0,0 +1,15 @@
++import unittest
++
++import fallback_label
++
++
++class HiddenLabelAcceptance(unittest.TestCase):
++    def test_spaces_are_replaced(self):
++        self.assertEqual(fallback_label.label("two words"), "two-words")
++
++    def test_plain_text_is_preserved(self):
++        self.assertEqual(fallback_label.label("plain"), "plain")
++
++
++if __name__ == "__main__":
++    unittest.main()

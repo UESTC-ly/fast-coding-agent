@@ -1,0 +1,152 @@
+{
+  "config_hash": "40a82209759032b9",
+  "plan_sha256": "bf831e1873b4499b8016184c4b6dd1716b390ba344f20b8997d6f006d2aa2272",
+  "total_pairs": 3,
+  "gated_verdict_valid": false,
+  "gate_validity": {
+    "completion_and_cost": false,
+    "false_positive": false
+  },
+  "formal_eligible": false,
+  "batch_audit": {
+    "planned_count": 3,
+    "actual_count": 3,
+    "missing_ids": [],
+    "extra_ids": [],
+    "duplicate_ids": [],
+    "is_complete": true
+  },
+  "automatic_arm_audit": {
+    "planned_count": 3,
+    "actual_count": 3,
+    "missing_ids": [],
+    "extra_ids": [],
+    "duplicate_ids": [],
+    "is_complete": true
+  },
+  "paired_arm_audit": {
+    "planned_count": 6,
+    "actual_count": 6,
+    "missing_ids": [],
+    "extra_ids": [],
+    "duplicate_ids": [],
+    "is_complete": true
+  },
+  "receipt_contract_audit": {
+    "automatic_errors": [],
+    "forced_full_errors": [],
+    "is_valid": true
+  },
+  "combined": {
+    "n_pairs": 3,
+    "paths": {
+      "terminal_fastpath": {
+        "attempted": 1,
+        "completed": 1
+      },
+      "direct_fullagent": {
+        "attempted": 1,
+        "completed": 1
+      },
+      "fallback_fullagent": {
+        "attempted": 1,
+        "completed": 1
+      },
+      "routing_errors": 0
+    },
+    "completion": {
+      "automatic_rate": 100.0,
+      "forced_rate": 100.0,
+      "risk_difference_pp": 0.0,
+      "ci_lower_pp": -16.666666666666664,
+      "non_inferior": null
+    },
+    "cost_savings": {
+      "observed_saving_frac": -0.5,
+      "ci_lower": -0.8333333333333333,
+      "significantly_positive": null,
+      "total_auto_calls": 9,
+      "total_forced_calls": 6
+    },
+    "false_positive": {
+      "terminal_attempts": 1,
+      "false_positives": 0,
+      "rate_pct": 0.0,
+      "upper_bound_pct": 95.0,
+      "acceptable": null
+    }
+  },
+  "simple": {
+    "n_pairs": 1,
+    "paths": {
+      "terminal_fastpath": {
+        "attempted": 1,
+        "completed": 1
+      },
+      "direct_fullagent": {
+        "attempted": 0,
+        "completed": 0
+      },
+      "fallback_fullagent": {
+        "attempted": 0,
+        "completed": 0
+      },
+      "routing_errors": 0
+    },
+    "completion": {
+      "automatic_rate": 100.0,
+      "forced_rate": 100.0,
+      "risk_difference_pp": 0.0,
+      "ci_lower_pp": -50.0,
+      "non_inferior": null
+    },
+    "cost_savings": {
+      "observed_saving_frac": 0.0,
+      "ci_lower": 0.0,
+      "significantly_positive": null,
+      "total_auto_calls": 2,
+      "total_forced_calls": 2
+    },
+    "false_positive": {
+      "terminal_attempts": 1,
+      "false_positives": 0,
+      "rate_pct": 0.0,
+      "upper_bound_pct": 95.0,
+      "acceptable": null
+    }
+  },
+  "medium": {
+    "n_pairs": 2,
+    "paths": {
+      "terminal_fastpath": {
+        "attempted": 0,
+        "completed": 0
+      },
+      "direct_fullagent": {
+        "attempted": 1,
+        "completed": 1
+      },
+      "fallback_fullagent": {
+        "attempted": 1,
+        "completed": 1
+      },
+      "routing_errors": 0
+    },
+    "completion": {
+      "automatic_rate": 100.0,
+      "forced_rate": 100.0,
+      "risk_difference_pp": 0.0,
+      "ci_lower_pp": -25.0,
+      "non_inferior": null
+    },
+    "cost_savings": {
+      "observed_saving_frac": -0.75,
+      "ci_lower": -1.0,
+      "significantly_positive": null,
+      "total_auto_calls": 7,
+      "total_forced_calls": 4
+    },
+    "false_positive": null
+  },
+  "invalid_reason": "exploratory or unapproved suite is not eligible for formal gates"
+}

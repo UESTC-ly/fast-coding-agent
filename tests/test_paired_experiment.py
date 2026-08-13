@@ -422,6 +422,54 @@ class TestResultSerialization:
 
         assert not (config.output_dir / "plan.json").exists()
 
+    def test_local_artifacts_are_fake_provider_only_before_initialization(
+        self, tmp_path: Path
+    ) -> None:
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        (artifacts / "source.patch").write_text("source\n")
+        (artifacts / "hidden.patch").write_text("hidden\n")
+        suite = tmp_path / "suite.json"
+        suite.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "tasks": [
+                        {
+                            "id": "local-artifact-task",
+                            "category": "simple",
+                            "fixture": {
+                                "type": "local_artifact",
+                                "source_patch_file": "artifacts/source.patch",
+                                "test_patch_file": "artifacts/hidden.patch",
+                                "source_patch_sha256": "source-hash",
+                                "test_patch_sha256": "hidden-hash",
+                            },
+                        }
+                    ],
+                }
+            )
+        )
+        config = ExperimentConfig(
+            suite_path=suite,
+            output_dir=tmp_path / "output",
+            provider="openai",
+            model="gpt-5.6-terra",
+            reasoning_effort="medium",
+            order_seed=42,
+            skip_preflight=True,
+            allow_unsealed=True,
+        )
+
+        with (
+            patch("benchmarks.run_paired_experiment.Config.from_env") as from_env,
+            pytest.raises(ValueError, match="only supported with provider=fake"),
+        ):
+            run_experiment(config)
+
+        from_env.assert_not_called()
+        assert not (config.output_dir / ".experiment.lock").exists()
+
     def test_seal_mismatch_blocks_before_provider_initialization(
         self, tmp_path: Path
     ) -> None:
@@ -722,6 +770,7 @@ class TestResultSerialization:
         execute.assert_called_once()
         plan = json.loads((config.output_dir / "plan.json").read_text())["plan"]
         assert plan["suite"]["unsealed"] is False
+        assert plan["suite"]["formal_eligible"] is False
         assert len(plan["suite"]["task_inputs"]) == 2
 
     @pytest.mark.parametrize("retire_child", [False, True])

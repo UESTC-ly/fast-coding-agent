@@ -1,0 +1,8 @@
+diff --git a/direct_identifier.py b/direct_identifier.py
+index 3ed3fe0..10cd2be 100644
+--- a/direct_identifier.py
++++ b/direct_identifier.py
+@@ -1,2 +1,2 @@
+ def identifier(value: str) -> str:
+-    return value
++    return value.strip().replace(":", "_")

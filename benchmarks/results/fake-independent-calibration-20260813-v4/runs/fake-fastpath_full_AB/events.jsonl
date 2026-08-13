@@ -1,0 +1,7 @@
+{"schema_version": 1, "seq": 1, "kind": "status", "turn": 0, "tool": "", "detail": "preparing fake · fake-model", "is_error": false, "meta": {"phase": "setup", "provider": "fake", "model": "fake-model"}, "at": "2026-08-13T09:31:16.875416+00:00"}
+{"schema_version": 1, "seq": 2, "kind": "status", "turn": 0, "tool": "", "detail": "starting Full Agent", "is_error": false, "meta": {"phase": "fullagent"}, "at": "2026-08-13T09:31:16.876833+00:00"}
+{"schema_version": 1, "seq": 3, "kind": "turn_start", "turn": 1, "tool": "", "detail": "", "is_error": false, "meta": {}, "at": "2026-08-13T09:31:16.915260+00:00"}
+{"schema_version": 1, "seq": 4, "kind": "tool_start", "turn": 1, "tool": "edit_file", "detail": "terminal_slug.py", "is_error": false, "meta": {}, "at": "2026-08-13T09:31:16.915655+00:00"}
+{"schema_version": 1, "seq": 5, "kind": "tool_end", "turn": 1, "tool": "edit_file", "detail": "terminal_slug.py", "is_error": false, "meta": {}, "at": "2026-08-13T09:31:16.916060+00:00"}
+{"schema_version": 1, "seq": 6, "kind": "turn_start", "turn": 2, "tool": "", "detail": "", "is_error": false, "meta": {}, "at": "2026-08-13T09:31:16.916393+00:00"}
+{"schema_version": 1, "seq": 7, "kind": "finish", "turn": 2, "tool": "", "detail": "deterministic fake edit complete", "is_error": false, "meta": {"reason": "explicit"}, "at": "2026-08-13T09:31:16.944141+00:00"}

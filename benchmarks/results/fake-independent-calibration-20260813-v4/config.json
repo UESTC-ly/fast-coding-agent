@@ -1,0 +1,13 @@
+{
+  "suite_path": "/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/fake-independent-calibration-20260813-v4/fake_suite.json",
+  "output_dir": "/Volumes/DevExpand/LLM/codeAgent/qqcode-langgraph-cli/benchmarks/results/fake-independent-calibration-20260813-v4",
+  "provider": "fake",
+  "model": "fake-model",
+  "reasoning_effort": "none",
+  "order_seed": 42,
+  "task_ids": [],
+  "max_tasks": null,
+  "calibration_only": false,
+  "skip_preflight": false,
+  "allow_unsealed": true
+}

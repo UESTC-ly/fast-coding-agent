@@ -1,0 +1,10 @@
+{"schema_version": 1, "seq": 1, "kind": "status", "turn": 0, "tool": "", "detail": "preparing fake · fake-model", "is_error": false, "meta": {"phase": "setup", "provider": "fake", "model": "fake-model"}, "at": "2026-08-13T09:31:17.864953+00:00"}
+{"schema_version": 1, "seq": 2, "kind": "status", "turn": 0, "tool": "", "detail": "routing · inspecting request", "is_error": false, "meta": {"phase": "routing"}, "at": "2026-08-13T09:31:17.866541+00:00"}
+{"schema_version": 1, "seq": 3, "kind": "status", "turn": 0, "tool": "", "detail": "routing · waiting for L1 classifier", "is_error": false, "meta": {"phase": "routing"}, "at": "2026-08-13T09:31:17.866714+00:00"}
+{"schema_version": 1, "seq": 4, "kind": "status", "turn": 0, "tool": "", "detail": "starting FastPath", "is_error": false, "meta": {"phase": "fastpath"}, "at": "2026-08-13T09:31:17.867063+00:00"}
+{"schema_version": 1, "seq": 5, "kind": "status", "turn": 0, "tool": "", "detail": "verification failed · escalating to Full Agent", "is_error": false, "meta": {"phase": "verification", "status": "failed"}, "at": "2026-08-13T09:31:17.939068+00:00"}
+{"schema_version": 1, "seq": 6, "kind": "turn_start", "turn": 1, "tool": "", "detail": "", "is_error": false, "meta": {}, "at": "2026-08-13T09:31:18.028436+00:00"}
+{"schema_version": 1, "seq": 7, "kind": "tool_start", "turn": 1, "tool": "edit_file", "detail": "fallback_label.py", "is_error": false, "meta": {}, "at": "2026-08-13T09:31:18.028835+00:00"}
+{"schema_version": 1, "seq": 8, "kind": "tool_end", "turn": 1, "tool": "edit_file", "detail": "fallback_label.py", "is_error": false, "meta": {}, "at": "2026-08-13T09:31:18.029272+00:00"}
+{"schema_version": 1, "seq": 9, "kind": "turn_start", "turn": 2, "tool": "", "detail": "", "is_error": false, "meta": {}, "at": "2026-08-13T09:31:18.029621+00:00"}
+{"schema_version": 1, "seq": 10, "kind": "finish", "turn": 2, "tool": "", "detail": "deterministic fake edit complete", "is_error": false, "meta": {"reason": "explicit"}, "at": "2026-08-13T09:31:18.058983+00:00"}

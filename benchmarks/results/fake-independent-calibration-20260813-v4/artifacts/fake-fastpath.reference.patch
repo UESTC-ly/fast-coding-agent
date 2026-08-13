@@ -1,0 +1,8 @@
+diff --git a/terminal_slug.py b/terminal_slug.py
+index eaf458b..edcd05d 100644
+--- a/terminal_slug.py
++++ b/terminal_slug.py
+@@ -1,2 +1,2 @@
+ def slug(value: str) -> str:
+-    return value
++    return value.replace("/", "_").replace("\\", "_")

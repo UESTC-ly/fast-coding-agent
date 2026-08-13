@@ -26,6 +26,14 @@ from qqcode.workspace.protocol import WorkspaceSnapshot, snapshot_directory
 #              multi-turn conversation, where turn N must build on turn N-1's
 #              output, which lives in the working tree and may not be committed.
 Seed = Literal["head", "worktree"]
+_DEFAULT_COPY_IGNORES = (
+    ".git",
+    "__pycache__",
+    "*.pyc",
+    ".pytest_cache",
+    ".venv",
+    "node_modules",
+)
 
 # Environment variables stripped before running any command (secret hygiene).
 SECRET_ENV_PREFIXES = (
@@ -129,6 +137,7 @@ class WorktreeWorkspace:
         use_git: bool = True,
         quota: WriteQuota | None = None,
         seed: Seed = "head",
+        copy_ignore_patterns: tuple[str, ...] | None = None,
     ):
         """
         Args:
@@ -139,6 +148,10 @@ class WorktreeWorkspace:
                 default) or the source's working tree ("worktree"). Only
                 meaningful on the git path — the copy fallback always copies the
                 working tree, so it already behaves as "worktree".
+            copy_ignore_patterns: Names omitted by the copy fallback. The
+                default excludes normal dependency and runner artifacts; a
+                disposable verifier can pass only ``(".git",)`` to mirror every
+                candidate path that finalization could otherwise copy.
         """
         self.source = source.resolve()
         self._seed: Seed = seed
@@ -154,8 +167,9 @@ class WorktreeWorkspace:
             shutil.copytree(
                 self.source,
                 self._root,
+                symlinks=True,
                 ignore=shutil.ignore_patterns(
-                    ".git", "__pycache__", "*.pyc", ".pytest_cache", ".venv", "node_modules"
+                    *(copy_ignore_patterns or _DEFAULT_COPY_IGNORES)
                 ),
             )
 

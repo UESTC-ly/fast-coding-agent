@@ -38,6 +38,7 @@ from benchmarks.qqcode_benchmark import (
     _ensure_venv,
     _fetch_fixture,
     _load_task_bundle,
+    _local_artifact_task_ids,
     _run_one,
     suite_schema_default,
 )
@@ -265,6 +266,7 @@ def _build_plan_receipt(
                 bool(sealed_manifest_sha256)
                 and seal_approved
                 and not config.allow_unsealed
+                and config.provider != "fake"
             ),
         },
         "schedule": [
@@ -312,6 +314,7 @@ def _validate_plan_receipt(
         bool(suite.get("sealed_manifest_sha256"))
         and suite.get("seal_approved") is True
         and not config.allow_unsealed
+        and config.provider != "fake"
     )
     if suite.get("formal_eligible") is not expected_formal_eligibility:
         raise ValueError("experiment plan formal eligibility is inconsistent")
@@ -625,6 +628,13 @@ def run_experiment(config: ExperimentConfig) -> list[PairedRun]:
     )
     if violations:
         raise ValueError(task_contract.format_violations(violations))
+    local_artifact_ids = _local_artifact_task_ids(tasks)
+    if local_artifact_ids and config.provider != "fake":
+        raise ValueError(
+            "local_artifact fixtures are only supported with provider=fake "
+            "until evaluator artifacts have OS-level isolation; tasks: "
+            + ", ".join(local_artifact_ids)
+        )
     provenance = _suite_provenance(config, tasks)
     tasks = _select_tasks(tasks, config)
 
