@@ -20,7 +20,7 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 # Fields that must not change after sealing. Runtime overrides (python version,
 # packages, environment) are deliberately excluded — those are platform config,
@@ -28,10 +28,20 @@ from typing import Any
 DEFAULT_IMMUTABLE_FIELDS = frozenset({
     "id",
     "statement",
+    "source_statement",
     "files_hint",
+    "allowed_paths",
     "test_patch",
     "source_patch",
     "category",
+    "repository_url",
+    "base_commit",
+    "acceptance_command",
+    "runtime_python",
+    "runtime_packages",
+    "runtime_environment",
+    "prepare_commands",
+    "fixture",
     "baseline_behavior",
     "target_behavior",
     "success_criteria",
@@ -110,6 +120,19 @@ def compute_suite_digest(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _manifest_tasks(manifest_path: Path) -> list[dict[str, Any]]:
+    """Read a direct task manifest while retaining legacy list compatibility."""
+    data = json.loads(manifest_path.read_text())
+    if isinstance(data, list):
+        return cast(list[dict[str, Any]], data)
+    if isinstance(data, dict) and isinstance(data.get("tasks"), list):
+        return cast(list[dict[str, Any]], data["tasks"])
+    raise ValueError(
+        f"{manifest_path}: seal_suite requires a direct tasks manifest; "
+        "composed suites must seal their resolved task bundle"
+    )
+
+
 def seal_suite(
     manifest_path: Path,
     immutable_fields: frozenset[str] = DEFAULT_IMMUTABLE_FIELDS,
@@ -137,7 +160,7 @@ def seal_suite(
     if not manifest_path.exists():
         raise FileNotFoundError(f"Manifest not found: {manifest_path}")
 
-    tasks = json.loads(manifest_path.read_text())
+    tasks = _manifest_tasks(manifest_path)
     digest = compute_suite_digest(tasks, immutable_fields)
 
     sealed = SealedManifest(
@@ -148,6 +171,29 @@ def seal_suite(
         immutable_fields=sorted(immutable_fields),
     )
 
+    sealed_path = manifest_path.with_suffix(".sealed.json")
+    sealed_path.write_text(
+        json.dumps(sealed.to_dict(), indent=2, sort_keys=True) + "\n"
+    )
+    return sealed_path
+
+
+def seal_tasks(
+    manifest_path: Path,
+    tasks: list[dict[str, Any]],
+    immutable_fields: frozenset[str] = DEFAULT_IMMUTABLE_FIELDS,
+    gates: PreRegisteredGates | None = None,
+) -> Path:
+    """Seal a task bundle already resolved from a composed manifest."""
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Manifest not found: {manifest_path}")
+    sealed = SealedManifest(
+        sealed_at=datetime.now(UTC).isoformat(),
+        suite_manifest=str(manifest_path),
+        suite_sha256=compute_suite_digest(tasks, immutable_fields),
+        pre_registered_gates=gates or PreRegisteredGates(),
+        immutable_fields=sorted(immutable_fields),
+    )
     sealed_path = manifest_path.with_suffix(".sealed.json")
     sealed_path.write_text(
         json.dumps(sealed.to_dict(), indent=2, sort_keys=True) + "\n"
@@ -223,7 +269,15 @@ def verify_sealed_manifest(
     Returns:
         Verification outcome with match status and warnings
     """
-    tasks = json.loads(manifest_path.read_text())
+    tasks = _manifest_tasks(manifest_path)
+    return verify_sealed_tasks(tasks, sealed)
+
+
+def verify_sealed_tasks(
+    tasks: list[dict[str, Any]],
+    sealed: SealedManifest,
+) -> VerificationOutcome:
+    """Verify a resolved direct or composed task bundle against its seal."""
     immutable_fields = frozenset(sealed.immutable_fields)
     current_digest = compute_suite_digest(tasks, immutable_fields)
 

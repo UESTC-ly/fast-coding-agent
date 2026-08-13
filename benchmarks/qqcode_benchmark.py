@@ -363,6 +363,14 @@ class RunRecord:
     # Why FastPath escalated, straight from the trace DB ("" when it succeeded
     # or was never attempted).
     fastpath_reason: str = ""
+    # Exact router attribution copied from the product trace. These defaults
+    # keep historical JSONL receipts loadable while new runs remain auditable.
+    route_layer: str = ""
+    route_decision: str = ""
+    l1_decision: str = ""
+    l1_confidence: float = 0.0
+    l2_override: bool = False
+    l2_reason: str = ""
     # Incident type: set when failure is NOT due to agent capability.
     # Runs with an incident are excluded from behavioral_rate and paired comparisons.
     # None=clean | "network"=HF/git/pip unreachable | "environment"=missing dep/venv
@@ -1419,6 +1427,12 @@ def _run_one(
             t = records[-1]
             base.fastpath_attempted = t.fastpath_attempted
             base.fastpath_success = t.fastpath_success
+            base.route_layer = t.route_layer
+            base.route_decision = t.route_decision
+            base.l1_decision = t.l1_decision
+            base.l1_confidence = t.l1_confidence
+            base.l2_override = t.l2_override
+            base.l2_reason = t.l2_reason
             # Surface why FastPath bailed and what killed the Full Agent. Without
             # this an `error` finish_reason arrives with no diagnosable cause.
             if t.fastpath_reason and t.fastpath_reason != "ok":
@@ -1683,7 +1697,24 @@ def _build_report(
                 if pairs else 0.0)
 
     fp_attempted = sum(1 for r in clean_auto if r.fastpath_attempted)
-    fp_completed = sum(1 for r in clean_auto if r.fastpath_success)
+    terminal_fastpath = [
+        r
+        for r in clean_auto
+        if r.mode_used == "fastpath" and r.finish_reason == "fastpath_ok"
+    ]
+    fp_terminal = len(terminal_fastpath)
+    fp_completed = sum(r.behavioral_complete for r in terminal_fastpath)
+    direct_fullagent = sum(
+        1
+        for r in clean_auto
+        if r.mode_used == "fullagent" and not r.fastpath_attempted
+    )
+    fallback_fullagent = sum(
+        1
+        for r in clean_auto
+        if r.mode_used == "fullagent" and r.fastpath_attempted
+    )
+    routed = fp_terminal + direct_fullagent + fallback_fullagent
     incidents_by_type: dict[str, int] = {}
     for r in records:
         if r.incident_type:
@@ -1763,7 +1794,10 @@ def _build_report(
         "fastpath": {
             "attempted": fp_attempted,
             "completed": fp_completed,
-            "upgrades": sum(1 for r in clean_auto if r.mode_used == "fullagent"),
+            "terminal": fp_terminal,
+            "direct_fullagent": direct_fullagent,
+            "upgrades": fallback_fullagent,
+            "routing_errors": len(clean_auto) - routed,
             "success_rate": fp_completed / fp_attempted if fp_attempted else 0.0,
         },
         "routing_by_difficulty": _routing_by_difficulty(records),
@@ -1936,7 +1970,10 @@ def _markdown(report: dict[str, Any]) -> str:
         "", "## FastPath Routing", "",
         f"- Attempted: {fp['attempted']}",
         f"- Succeeded: {fp['completed']}",
+        f"- Terminal FastPath: {fp['terminal']}",
+        f"- Direct Full Agent: {fp['direct_fullagent']}",
         f"- Upgraded to Full Agent: {fp['upgrades']}",
+        f"- Routing errors: {fp['routing_errors']}",
         f"- Success rate: {fp['success_rate']:.3f}",
         "", "## Paired Comparison", "",
         f"- Both-complete pairs: {p['pairs']}",

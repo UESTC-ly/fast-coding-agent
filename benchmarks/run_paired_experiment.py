@@ -18,27 +18,38 @@ import hashlib
 import json
 import random
 import sys
-import time
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
-# Import existing benchmark infrastructure
-from benchmarks.qqcode_benchmark import (
-    RunRecord,
-    _run_one,
-    _fetch_fixture,
-    _ensure_venv,
-    load_tasks,
-    RepoCache,
-)
+from benchmarks import sealed_protocol, suite_lifecycle, task_contract
 from benchmarks.paired_statistics import (
     audit_batch_completeness,
     exact_binomial_fp_upper_bound,
     paired_bootstrap_cost_saving,
     paired_risk_difference_ci,
 )
+
+# Import existing benchmark infrastructure
+from benchmarks.qqcode_benchmark import (
+    RepoCache,
+    RunRecord,
+    _ensure_venv,
+    _fetch_fixture,
+    _load_task_bundle,
+    _run_one,
+    suite_schema_default,
+)
 from qqcode.config import Config
+
+_RECEIPT_FILENAMES = (
+    "config.json",
+    "plan.json",
+    "paired_runs.jsonl",
+    "preflight_receipts.jsonl",
+    "analysis.json",
+)
 
 
 @dataclass
@@ -51,13 +62,23 @@ class ExperimentConfig:
     model: str
     reasoning_effort: str
     order_seed: int
+    task_ids: tuple[str, ...] = ()
     max_tasks: int | None = None
     calibration_only: bool = False
     # When True, skip fixture preflight and run agents directly. Only safe when
     # the task suite has already been verified offline.
     skip_preflight: bool = False
+    # Deliberately permits an unsealed suite for disposable fake-provider or
+    # exploratory calibration only. A present-but-invalid seal is never waived.
+    allow_unsealed: bool = False
 
-    def to_dict(self) -> dict:
+    def __post_init__(self) -> None:
+        # `git worktree add` resolves relative destinations from implementation-
+        # specific working directories. Canonicalize once so every cache,
+        # workspace, receipt, and config hash names the same location.
+        self.output_dir = self.output_dir.resolve()
+
+    def to_dict(self) -> dict[str, object]:
         return {
             "suite_path": str(self.suite_path),
             "output_dir": str(self.output_dir),
@@ -65,9 +86,11 @@ class ExperimentConfig:
             "model": self.model,
             "reasoning_effort": self.reasoning_effort,
             "order_seed": self.order_seed,
+            "task_ids": list(self.task_ids),
             "max_tasks": self.max_tasks,
             "calibration_only": self.calibration_only,
             "skip_preflight": self.skip_preflight,
+            "allow_unsealed": self.allow_unsealed,
         }
 
     def hash(self) -> str:
@@ -115,13 +138,212 @@ def assign_orders(
     return orders
 
 
+def assign_orders_by_difficulty(
+    tasks: list[dict[str, Any]], seed: int
+) -> dict[str, Literal["AB", "BA"]]:
+    """Assign balanced crossover order independently in each difficulty."""
+    grouped: dict[str, list[str]] = {"simple": [], "medium": []}
+    for task in tasks:
+        grouped[_task_difficulty(task)].append(task["id"])
+
+    orders: dict[str, Literal["AB", "BA"]] = {}
+    for difficulty, task_ids in grouped.items():
+        # Derive an independent deterministic shuffle for each stratum from the
+        # single pre-registered seed.
+        digest = hashlib.sha256(f"{seed}:{difficulty}".encode()).hexdigest()
+        orders.update(assign_orders(task_ids, int(digest[:16], 16)))
+    return orders
+
+
+def _task_difficulty(task: dict[str, Any]) -> Literal["simple", "medium"]:
+    """Read both the sealed-suite and legacy paired-runner field names."""
+    difficulty = task.get("difficulty", task.get("category"))
+    if difficulty not in {"simple", "medium"}:
+        raise ValueError(
+            f"Task {task.get('id', '<unknown>')} is not in a paired stratum: "
+            f"{difficulty!r}"
+        )
+    return cast(Literal["simple", "medium"], difficulty)
+
+
+def _select_tasks(
+    tasks: list[dict[str, Any]], config: ExperimentConfig
+) -> list[dict[str, Any]]:
+    """Apply the pre-registered task selection in a deterministic order."""
+    selected = tasks
+    if config.task_ids:
+        wanted = set(config.task_ids)
+        selected = [task for task in selected if task["id"] in wanted]
+        selected_ids = {task["id"] for task in selected}
+        missing = [
+            task_id for task_id in config.task_ids if task_id not in selected_ids
+        ]
+        if missing:
+            raise ValueError(f"Unknown task id(s): {', '.join(missing)}")
+    if config.calibration_only:
+        selected = [task for task in selected if task.get("calibration", False)]
+    if config.max_tasks is not None:
+        selected = selected[: config.max_tasks]
+    return selected
+
+
+def _canonical_digest(value: object) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _suite_provenance(
+    config: ExperimentConfig, tasks: list[dict[str, Any]]
+) -> dict[str, object]:
+    """Verify a suite seal and freeze the exact suite inputs used for a run."""
+    suite_path = config.suite_path
+    suite_file_sha256 = hashlib.sha256(suite_path.read_bytes()).hexdigest()
+    sealed_path = suite_path.with_suffix(".sealed.json")
+    if not sealed_path.exists():
+        if not config.allow_unsealed:
+            raise FileNotFoundError(
+                f"No sealed manifest at {sealed_path}; use --allow-unsealed only "
+                "for disposable fake-provider or exploratory calibration"
+            )
+        return {
+            "path": str(suite_path.resolve()),
+            "file_sha256": suite_file_sha256,
+            "unsealed": True,
+            "sealed_manifest_path": None,
+            "sealed_manifest_sha256": "",
+            "sealed_manifest_file_sha256": "",
+            "seal_approved": False,
+        }
+
+    sealed = sealed_protocol.load_sealed_manifest(sealed_path)
+    outcome = sealed_protocol.verify_sealed_tasks(tasks, sealed)
+    approval_valid = outcome.has_approval or config.allow_unsealed
+    if not outcome.digest_match or not approval_valid:
+        raise ValueError(
+            "sealed suite digest mismatch or approval failure: "
+            + "; ".join(outcome.warnings)
+        )
+    return {
+        "path": str(suite_path.resolve()),
+        "file_sha256": suite_file_sha256,
+        "unsealed": False,
+        "sealed_manifest_path": str(sealed_path.resolve()),
+        # RunRecord historically stores the sealed suite content digest in its
+        # sealed_manifest_sha256 field; retain that receipt contract.
+        "sealed_manifest_sha256": sealed.suite_sha256,
+        "sealed_manifest_file_sha256": hashlib.sha256(
+            sealed_path.read_bytes()
+        ).hexdigest(),
+        "seal_approved": outcome.has_approval,
+    }
+
+
+def _build_plan_receipt(
+    config: ExperimentConfig,
+    tasks: list[dict[str, Any]],
+    orders: dict[str, Literal["AB", "BA"]],
+    *,
+    suite_file_sha256: str,
+    sealed_manifest_sha256: str,
+    sealed_manifest_file_sha256: str,
+    task_input_receipts: list[dict[str, str]] | None = None,
+    seal_approved: bool = False,
+) -> dict[str, object]:
+    """Freeze the selected schedule before provisioning or model calls."""
+    plan: dict[str, object] = {
+        "schema_version": 1,
+        "config_hash": config.hash(),
+        "suite": {
+            "path": str(config.suite_path.resolve()),
+            "file_sha256": suite_file_sha256,
+            "unsealed": not bool(sealed_manifest_sha256),
+            "sealed_manifest_sha256": sealed_manifest_sha256,
+            "sealed_manifest_file_sha256": sealed_manifest_file_sha256,
+            "task_inputs": task_input_receipts or [],
+            "seal_approved": seal_approved,
+            "formal_eligible": (
+                bool(sealed_manifest_sha256)
+                and seal_approved
+                and not config.allow_unsealed
+            ),
+        },
+        "schedule": [
+            {
+                "task_id": task["id"],
+                "difficulty": _task_difficulty(task),
+                "order": orders[task["id"]],
+                "arms": ["automatic", "forced_full"],
+            }
+            for task in tasks
+        ],
+    }
+    return {"plan": plan, "plan_sha256": _canonical_digest(plan)}
+
+
+def _validate_plan_receipt(
+    config: ExperimentConfig, receipt: dict[str, Any]
+) -> dict[str, Any]:
+    plan = receipt.get("plan")
+    if not isinstance(plan, dict):
+        raise ValueError("experiment plan receipt has no plan object")
+    if receipt.get("plan_sha256") != _canonical_digest(plan):
+        raise ValueError("experiment plan digest mismatch")
+    if plan.get("config_hash") != config.hash():
+        raise ValueError("experiment plan config hash mismatch")
+    schedule = plan.get("schedule")
+    if not isinstance(schedule, list):
+        raise ValueError("experiment plan has no schedule")
+    task_ids = [entry.get("task_id") for entry in schedule]
+    if any(not isinstance(task_id, str) for task_id in task_ids):
+        raise ValueError("experiment plan contains an invalid task id")
+    if len(task_ids) != len(set(task_ids)):
+        raise ValueError("experiment plan contains duplicate task ids")
+    for entry in schedule:
+        if entry.get("arms") != ["automatic", "forced_full"]:
+            raise ValueError("experiment plan contains an invalid paired schedule")
+        if entry.get("difficulty") not in {"simple", "medium"}:
+            raise ValueError("experiment plan contains an invalid difficulty")
+        if entry.get("order") not in {"AB", "BA"}:
+            raise ValueError("experiment plan contains an invalid crossover order")
+    suite = plan.get("suite")
+    if not isinstance(suite, dict):
+        raise ValueError("experiment plan has no suite provenance")
+    expected_formal_eligibility = (
+        bool(suite.get("sealed_manifest_sha256"))
+        and suite.get("seal_approved") is True
+        and not config.allow_unsealed
+    )
+    if suite.get("formal_eligible") is not expected_formal_eligibility:
+        raise ValueError("experiment plan formal eligibility is inconsistent")
+    return plan
+
+
+def _load_plan_receipt(config: ExperimentConfig) -> dict[str, Any]:
+    path = config.output_dir / "plan.json"
+    if not path.exists():
+        raise FileNotFoundError(f"No immutable experiment plan at {path}")
+    receipt = json.loads(path.read_text())
+    _validate_plan_receipt(config, receipt)
+    return cast(dict[str, Any], receipt)
+
+
+def _save_plan_receipt(
+    config: ExperimentConfig, receipt: dict[str, object]
+) -> None:
+    path = config.output_dir / "plan.json"
+    if path.exists():
+        raise FileExistsError(f"Refusing to overwrite experiment plan at {path}")
+    _write_text_atomic(path, json.dumps(receipt, indent=2))
+
+
 def execute_paired_run(
-    task: dict,
+    task: dict[str, Any],
     order: Literal["AB", "BA"],
     config: ExperimentConfig,
     cache: RepoCache,
     qqcode_config: Config,
     output_dir: Path,
+    sealed_manifest_sha256: str = "",
 ) -> PairedRun:
     """Execute one task in both Automatic and Forced Full modes.
 
@@ -137,7 +359,7 @@ def execute_paired_run(
         PairedRun with results from both modes
     """
     task_id = task["id"]
-    difficulty = task["difficulty"]
+    difficulty = _task_difficulty(task)
     run = PairedRun(task_id=task_id, difficulty=difficulty, order=order)
 
     # Fetch fixture once for both runs
@@ -180,6 +402,7 @@ def execute_paired_run(
                 model=config.model,
                 provider=config.provider,
                 reasoning_effort=config.reasoning_effort,
+                sealed_manifest_sha256=sealed_manifest_sha256,
             )
 
             if field_prefix == "automatic":
@@ -216,10 +439,11 @@ class PreflightError(RuntimeError):
 
 
 def run_preflight_phase(
-    tasks: list[dict],
+    tasks: list[dict[str, Any]],
     config: ExperimentConfig,
     cache: RepoCache,
     qqcode_config: Config,
+    sealed_manifest_sha256: str = "",
 ) -> list[RunRecord]:
     """Verify fixtures for every task before spending on agent runs.
 
@@ -246,7 +470,7 @@ def run_preflight_phase(
             # so the receipt accurately reflects what went wrong.
             rec = RunRecord(
                 task_id=task_id,
-                category=task.get("difficulty", "unknown"),
+                category=_task_difficulty(task),
                 mode="preflight",
                 order="preflight",
                 cycle=0,
@@ -269,7 +493,7 @@ def run_preflight_phase(
                 preflight_ready=False,
                 baseline_failed=None,
                 reference_passed=None,
-                sealed_manifest_sha256="",
+                sealed_manifest_sha256=sealed_manifest_sha256,
             )
             records.append(rec)
             continue
@@ -285,6 +509,7 @@ def run_preflight_phase(
             run_dir=run_dir,
             config=qqcode_config,
             execute=False,
+            sealed_manifest_sha256=sealed_manifest_sha256,
         )
         records.append(rec)
 
@@ -295,10 +520,83 @@ def save_preflight_receipts(config: ExperimentConfig, records: list[RunRecord]) 
     """Persist preflight records as JSONL so failures are auditable after abort."""
     path = config.output_dir / "preflight_receipts.jsonl"
     config.output_dir.mkdir(parents=True, exist_ok=True)
-    with path.open("w") as f:
-        for rec in records:
-            f.write(json.dumps(rec.to_dict()) + "\n")
+    payload = "".join(json.dumps(rec.to_dict()) + "\n" for rec in records)
+    _write_text_atomic(path, payload)
     return path
+
+
+def _write_text_atomic(path: Path, content: str) -> None:
+    """Replace one receipt atomically so interruption cannot leave half JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as handle:
+        handle.write(content)
+        temporary = Path(handle.name)
+    temporary.replace(path)
+
+
+def _claim_output(config: ExperimentConfig) -> None:
+    """Atomically claim an output directory before provisioning or API calls."""
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+    claim = config.output_dir / ".experiment.lock"
+    try:
+        with claim.open("x") as handle:
+            handle.write(config.hash() + "\n")
+    except FileExistsError as exc:
+        raise FileExistsError(
+            f"Experiment output is already claimed: {claim}"
+        ) from exc
+
+
+def _ensure_fresh_output(config: ExperimentConfig) -> None:
+    existing = [
+        name for name in _RECEIPT_FILENAMES if (config.output_dir / name).exists()
+    ]
+    if existing:
+        raise FileExistsError(
+            "Refusing to overwrite existing experiment receipt(s): "
+            + ", ".join(existing)
+        )
+    for directory_name in ("runs", "preflight"):
+        directory = config.output_dir / directory_name
+        if directory.exists() and any(directory.iterdir()):
+            raise FileExistsError(
+                f"Refusing to overwrite existing experiment artifacts in {directory}"
+            )
+
+
+def validate_saved_config(config: ExperimentConfig) -> None:
+    """Refuse analyze-only relabeling with a different experiment config."""
+    path = config.output_dir / "config.json"
+    if not path.exists():
+        raise FileNotFoundError(f"No saved experiment config at {path}")
+    saved = json.loads(path.read_text())
+    saved.setdefault("task_ids", [])
+    saved.setdefault("max_tasks", None)
+    saved.setdefault("calibration_only", False)
+    saved.setdefault("skip_preflight", False)
+    saved.setdefault("allow_unsealed", False)
+    saved["output_dir"] = str(Path(saved["output_dir"]).resolve())
+    if saved != config.to_dict():
+        raise ValueError(
+            "Analyze-only configuration does not match saved config.json"
+        )
+
+
+def save_analysis(path: Path, analysis: dict[str, Any]) -> None:
+    """Write a new analysis or verify an existing receipt without replacing it."""
+    if path.exists():
+        if json.loads(path.read_text()) != analysis:
+            raise FileExistsError(
+                f"Refusing to overwrite different analysis receipt at {path}"
+            )
+        return
+    _write_text_atomic(path, json.dumps(analysis, indent=2))
 
 
 def run_experiment(config: ExperimentConfig) -> list[PairedRun]:
@@ -310,18 +608,56 @@ def run_experiment(config: ExperimentConfig) -> list[PairedRun]:
     Returns:
         List of PairedRun results
     """
-    # Load task suite
-    tasks = load_tasks(config.suite_path)
+    _ensure_fresh_output(config)
 
-    # Filter tasks
-    if config.calibration_only:
-        tasks = [t for t in tasks if t.get("calibration", False)]
-    if config.max_tasks is not None:
-        tasks = tasks[: config.max_tasks]
+    tasks, task_inputs, lifecycles = _load_task_bundle(config.suite_path)
+    refusing = suite_lifecycle.refusals(
+        lifecycles, suite_lifecycle.OPERATION_EXECUTE
+    )
+    if refusing:
+        raise ValueError(
+            suite_lifecycle.format_refusal(
+                suite_lifecycle.OPERATION_EXECUTE, refusing
+            )
+        )
+    violations = task_contract.validate_task_contracts(
+        tasks, suite_default=suite_schema_default(config.suite_path)
+    )
+    if violations:
+        raise ValueError(task_contract.format_violations(violations))
+    provenance = _suite_provenance(config, tasks)
+    tasks = _select_tasks(tasks, config)
 
-    # Assign orders
-    task_ids = [t["id"] for t in tasks]
-    orders = assign_orders(task_ids, config.order_seed)
+    # Freeze the exact selected schedule and suite identity before any fixture
+    # provisioning or provider initialization.
+    orders = assign_orders_by_difficulty(tasks, config.order_seed)
+    plan_receipt = _build_plan_receipt(
+        config,
+        tasks,
+        orders,
+        suite_file_sha256=cast(str, provenance["file_sha256"]),
+        sealed_manifest_sha256=cast(
+            str, provenance["sealed_manifest_sha256"]
+        ),
+        sealed_manifest_file_sha256=cast(
+            str, provenance["sealed_manifest_file_sha256"]
+        ),
+        task_input_receipts=[
+            {
+                "path": str(path.resolve()),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+            for path in task_inputs
+        ],
+        seal_approved=bool(provenance["seal_approved"]),
+    )
+    _claim_output(config)
+    _save_plan_receipt(config, plan_receipt)
+
+    # Establish an ownership/config receipt before provisioning or model calls.
+    # A killed run will therefore be rejected rather than silently resumed or
+    # overwritten by a later invocation.
+    save_results(config, [])
 
     # Initialize infrastructure
     cache = RepoCache(config.output_dir / "repos")
@@ -331,7 +667,13 @@ def run_experiment(config: ExperimentConfig) -> list[PairedRun]:
     # Any failure aborts the batch and preserves receipts on disk.
     if not config.skip_preflight:
         print(f"Running preflight checks for {len(tasks)} task(s)...")
-        preflight_records = run_preflight_phase(tasks, config, cache, qqcode_config)
+        preflight_records = run_preflight_phase(
+            tasks,
+            config,
+            cache,
+            qqcode_config,
+            cast(str, provenance["sealed_manifest_sha256"]),
+        )
         receipts_path = save_preflight_receipts(config, preflight_records)
         failed_ids = [r.task_id for r in preflight_records if not r.preflight_ready]
         if failed_ids:
@@ -347,7 +689,7 @@ def run_experiment(config: ExperimentConfig) -> list[PairedRun]:
     results: list[PairedRun] = []
     for i, task in enumerate(tasks, 1):
         task_id = task["id"]
-        difficulty = task["difficulty"]
+        difficulty = _task_difficulty(task)
         order = orders[task_id]
 
         print(f"[{i}/{len(tasks)}] Running {task_id} ({difficulty}, {order})")
@@ -359,6 +701,9 @@ def run_experiment(config: ExperimentConfig) -> list[PairedRun]:
             cache=cache,
             qqcode_config=qqcode_config,
             output_dir=config.output_dir,
+            sealed_manifest_sha256=cast(
+                str, provenance["sealed_manifest_sha256"]
+            ),
         )
         results.append(paired_run)
 
@@ -379,13 +724,14 @@ def save_results(config: ExperimentConfig, results: list[PairedRun]) -> None:
 
     # Save configuration
     config_path = config.output_dir / "config.json"
-    config_path.write_text(json.dumps(config.to_dict(), indent=2))
+    _write_text_atomic(config_path, json.dumps(config.to_dict(), indent=2))
 
     # Save results
     results_path = config.output_dir / "paired_runs.jsonl"
-    with results_path.open("w") as f:
-        for run in results:
-            f.write(json.dumps(_paired_run_to_dict(run)) + "\n")
+    payload = "".join(
+        json.dumps(_paired_run_to_dict(run)) + "\n" for run in results
+    )
+    _write_text_atomic(results_path, payload)
 
 
 def load_results(results_path: Path) -> list[PairedRun]:
@@ -428,7 +774,7 @@ def load_results(results_path: Path) -> list[PairedRun]:
     return results
 
 
-def _paired_run_to_dict(run: PairedRun) -> dict:
+def _paired_run_to_dict(run: PairedRun) -> dict[str, Any]:
     """Convert PairedRun to JSON-serializable dict."""
     return {
         "task_id": run.task_id,
@@ -445,9 +791,22 @@ def _paired_run_to_dict(run: PairedRun) -> dict:
     }
 
 
+def _audit_dict(audit: Any) -> dict[str, object]:
+    return {
+        "planned_count": audit.planned_count,
+        "actual_count": audit.actual_count,
+        "missing_ids": sorted(audit.missing_ids),
+        "extra_ids": sorted(audit.extra_ids),
+        "duplicate_ids": sorted(audit.duplicate_ids),
+        "is_complete": audit.is_complete,
+    }
+
+
 def analyze_results(
-    config: ExperimentConfig, results: list[PairedRun]
-) -> dict:
+    config: ExperimentConfig,
+    results: list[PairedRun],
+    plan_receipt: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Analyze paired results and compute statistics.
 
     Args:
@@ -461,58 +820,258 @@ def analyze_results(
     simple_runs = [r for r in results if r.difficulty == "simple"]
     medium_runs = [r for r in results if r.difficulty == "medium"]
 
-    report = {
+    plan_error: str | None = None
+    try:
+        receipt = plan_receipt or _load_plan_receipt(config)
+        plan = _validate_plan_receipt(config, receipt)
+        schedule = cast(list[dict[str, Any]], plan["schedule"])
+    except (FileNotFoundError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        plan_error = str(exc)
+        receipt = None
+        schedule = []
+
+    planned_ids = {entry["task_id"] for entry in schedule}
+    batch_audit = audit_batch_completeness(
+        planned_ids, [run.task_id for run in results]
+    )
+    planned_auto_arms = {
+        f"{entry['task_id']}:automatic" for entry in schedule
+    }
+    planned_paired_arms = planned_auto_arms | {
+        f"{entry['task_id']}:forced_full" for entry in schedule
+    }
+    actual_auto_arms = [
+        f"{run.automatic_record.task_id}:automatic"
+        for run in results
+        if run.automatic_record is not None
+    ]
+    actual_paired_arms = [
+        *actual_auto_arms,
+        *(
+            f"{run.forced_full_record.task_id}:forced_full"
+            for run in results
+            if run.forced_full_record is not None
+        ),
+    ]
+    automatic_arm_audit = audit_batch_completeness(
+        planned_auto_arms, actual_auto_arms
+    )
+    paired_arm_audit = audit_batch_completeness(
+        planned_paired_arms, actual_paired_arms
+    )
+    schedule_by_id = {entry["task_id"]: entry for entry in schedule}
+    expected_seal = ""
+    formal_eligible = False
+    if receipt:
+        plan_suite = cast(dict[str, Any], plan.get("suite", {}))
+        expected_seal = str(plan_suite.get("sealed_manifest_sha256", ""))
+        formal_eligible = plan_suite.get("formal_eligible") is True
+    automatic_receipt_errors: list[str] = []
+    forced_receipt_errors: list[str] = []
+    for run in results:
+        scheduled = schedule_by_id.get(run.task_id)
+        if scheduled is None:
+            continue
+        if run.difficulty != scheduled["difficulty"]:
+            automatic_receipt_errors.append(
+                f"{run.task_id}: paired difficulty does not match plan"
+            )
+        if run.order != scheduled["order"]:
+            automatic_receipt_errors.append(
+                f"{run.task_id}: paired order does not match plan"
+            )
+        if run.automatic_record is not None:
+            record = run.automatic_record
+            if record.task_id != run.task_id or record.mode != "automatic":
+                automatic_receipt_errors.append(
+                    f"{run.task_id}: invalid Automatic arm identity"
+                )
+            if record.sealed_manifest_sha256 != expected_seal:
+                automatic_receipt_errors.append(
+                    f"{run.task_id}: Automatic arm seal digest mismatch"
+                )
+        if run.forced_full_record is not None:
+            record = run.forced_full_record
+            if record.task_id != run.task_id or record.mode != "full":
+                forced_receipt_errors.append(
+                    f"{run.task_id}: invalid Forced Full arm identity"
+                )
+            if record.sealed_manifest_sha256 != expected_seal:
+                forced_receipt_errors.append(
+                    f"{run.task_id}: Forced Full arm seal digest mismatch"
+                )
+    plan_valid = plan_error is None
+    paired_gates_valid = (
+        plan_valid
+        and formal_eligible
+        and batch_audit.is_complete
+        and paired_arm_audit.is_complete
+        and not automatic_receipt_errors
+        and not forced_receipt_errors
+    )
+    false_positive_gate_valid = (
+        plan_valid
+        and formal_eligible
+        and batch_audit.is_complete
+        and automatic_arm_audit.is_complete
+        and not automatic_receipt_errors
+    )
+
+    report: dict[str, Any] = {
         "config_hash": config.hash(),
+        "plan_sha256": receipt.get("plan_sha256") if receipt else None,
         "total_pairs": len(results),
+        "gated_verdict_valid": (
+            paired_gates_valid and false_positive_gate_valid
+        ),
+        "gate_validity": {
+            "completion_and_cost": paired_gates_valid,
+            "false_positive": false_positive_gate_valid,
+        },
+        "formal_eligible": formal_eligible,
+        "batch_audit": _audit_dict(batch_audit),
+        "automatic_arm_audit": _audit_dict(automatic_arm_audit),
+        "paired_arm_audit": _audit_dict(paired_arm_audit),
+        "receipt_contract_audit": {
+            "automatic_errors": automatic_receipt_errors,
+            "forced_full_errors": forced_receipt_errors,
+            "is_valid": not automatic_receipt_errors
+            and not forced_receipt_errors,
+        },
+        "combined": _analyze_stratum(simple_runs + medium_runs),
         "simple": _analyze_stratum(simple_runs),
         "medium": _analyze_stratum(medium_runs),
     }
 
+    if not paired_gates_valid:
+        for stratum in ("combined", "simple", "medium"):
+            section = report[stratum]
+            if "completion" in section:
+                section["completion"]["non_inferior"] = None
+            if "cost_savings" in section:
+                section["cost_savings"]["significantly_positive"] = None
+    if not false_positive_gate_valid:
+        for stratum in ("combined", "simple", "medium"):
+            section = report[stratum]
+            if section.get("false_positive") is not None:
+                section["false_positive"]["acceptable"] = None
+    invalid_reasons = []
+    if plan_error:
+        invalid_reasons.append(f"invalid or missing plan receipt: {plan_error}")
+    if plan_valid and not formal_eligible:
+        invalid_reasons.append(
+            "exploratory or unapproved suite is not eligible for formal gates"
+        )
+    if not batch_audit.is_complete:
+        invalid_reasons.append("task receipts do not match the frozen schedule")
+    if not paired_arm_audit.is_complete:
+        invalid_reasons.append("one or more scheduled paired arms are missing")
+    if not automatic_arm_audit.is_complete:
+        invalid_reasons.append("one or more scheduled Automatic arms are missing")
+    if automatic_receipt_errors or forced_receipt_errors:
+        invalid_reasons.append("one or more arm receipts violate the frozen plan")
+    if invalid_reasons:
+        report["invalid_reason"] = "; ".join(invalid_reasons)
+
     return report
 
 
-def _analyze_stratum(runs: list[PairedRun]) -> dict:
+def _analyze_stratum(runs: list[PairedRun]) -> dict[str, Any]:
     """Analyze one difficulty stratum."""
-    # Filter to complete pairs only
-    complete = [r for r in runs if r.automatic_record and r.forced_full_record]
-
-    if not complete:
-        return {"error": "No complete pairs"}
-
-    # Extract completion flags
-    auto_complete = [r.automatic_record.behavioral_complete for r in complete]
-    forced_complete = [r.forced_full_record.behavioral_complete for r in complete]
-
-    # Extract model call counts for cost savings gate (gate 2: reduce model calls).
-    auto_calls = [r.automatic_record.model_calls for r in complete]
-    forced_calls = [r.forced_full_record.model_calls for r in complete]
-
-    # Terminal FastPath: mode_used=="fastpath" and finish_reason=="fastpath_ok"
-    # means the agent committed without escalating. A false positive is one where
-    # behavioral_complete is False despite the FastPath claiming success.
-    terminal_fp_attempts = [
-        r for r in complete
-        if r.automatic_record.mode_used == "fastpath"
-        and r.automatic_record.finish_reason == "fastpath_ok"
+    # Gates 1 and 2 need two clean arms. Gate 3 and path attribution need only
+    # the clean Automatic arm, so a missing/incident Forced Full run must not
+    # erase a terminal FastPath observation.
+    complete = [
+        r
+        for r in runs
+        if r.automatic_record
+        and r.forced_full_record
+        and r.automatic_record.incident_type is None
+        and r.forced_full_record.incident_type is None
     ]
-    n_terminal = len(terminal_fp_attempts)
-    n_fp = sum(
-        1 for r in terminal_fp_attempts
-        if not r.automatic_record.behavioral_complete
-    )
+    clean_auto = [
+        r.automatic_record
+        for r in runs
+        if r.automatic_record and r.automatic_record.incident_type is None
+    ]
 
-    # Compute three gates
-    completion_result = paired_risk_difference_ci(auto_complete, forced_complete)
-    cost_result = paired_bootstrap_cost_saving(auto_calls, forced_calls)
+    terminal = [
+        record
+        for record in clean_auto
+        if record.mode_used == "fastpath" and record.finish_reason == "fastpath_ok"
+    ]
+    direct = [
+        record
+        for record in clean_auto
+        if record.mode_used == "fullagent" and not record.fastpath_attempted
+    ]
+    fallback = [
+        record
+        for record in clean_auto
+        if record.mode_used == "fullagent" and record.fastpath_attempted
+    ]
+    routed = {id(record) for record in terminal + direct + fallback}
+    paths = {
+        "terminal_fastpath": {
+            "attempted": len(terminal),
+            "completed": sum(record.behavioral_complete for record in terminal),
+        },
+        "direct_fullagent": {
+            "attempted": len(direct),
+            "completed": sum(record.behavioral_complete for record in direct),
+        },
+        "fallback_fullagent": {
+            "attempted": len(fallback),
+            "completed": sum(record.behavioral_complete for record in fallback),
+        },
+        "routing_errors": sum(id(record) not in routed for record in clean_auto),
+    }
 
+    n_terminal = len(terminal)
+    n_fp = sum(not record.behavioral_complete for record in terminal)
     fp_result = (
         exact_binomial_fp_upper_bound(n_terminal, n_fp)
         if n_terminal > 0
         else None
     )
+    false_positive = {
+        "terminal_attempts": n_terminal,
+        "false_positives": n_fp,
+        "rate_pct": fp_result.observed_rate * 100 if fp_result else None,
+        "upper_bound_pct": fp_result.ci_upper * 100 if fp_result else None,
+        "acceptable": fp_result.acceptable if fp_result else None,
+    } if n_terminal > 0 else None
+
+    if not complete:
+        return {
+            "n_pairs": 0,
+            "error": "No clean complete pairs",
+            "paths": paths,
+            "false_positive": false_positive,
+        }
+
+    # Extract completion flags
+    automatic_records: list[RunRecord] = []
+    forced_records: list[RunRecord] = []
+    for run in complete:
+        assert run.automatic_record is not None
+        assert run.forced_full_record is not None
+        automatic_records.append(run.automatic_record)
+        forced_records.append(run.forced_full_record)
+    auto_complete = [record.behavioral_complete for record in automatic_records]
+    forced_complete = [record.behavioral_complete for record in forced_records]
+
+    # Extract model call counts for cost savings gate (gate 2: reduce model calls).
+    auto_calls = [record.model_calls for record in automatic_records]
+    forced_calls = [record.model_calls for record in forced_records]
+
+    # Compute three gates
+    completion_result = paired_risk_difference_ci(auto_complete, forced_complete)
+    cost_result = paired_bootstrap_cost_saving(auto_calls, forced_calls)
 
     return {
         "n_pairs": len(complete),
+        "paths": paths,
         "completion": {
             "automatic_rate": completion_result.automatic_successes / completion_result.n_pairs * 100,
             "forced_rate": completion_result.forced_successes / completion_result.n_pairs * 100,
@@ -527,53 +1086,70 @@ def _analyze_stratum(runs: list[PairedRun]) -> dict:
             "total_auto_calls": cost_result.total_auto_calls,
             "total_forced_calls": cost_result.total_forced_calls,
         },
-        "false_positive": {
-            "terminal_attempts": n_terminal,
-            "false_positives": n_fp,
-            "rate_pct": fp_result.rate_pct if fp_result else None,
-            "upper_bound_pct": fp_result.upper_bound_pct if fp_result else None,
-            "acceptable": fp_result.acceptable if fp_result else None,
-        } if n_terminal > 0 else None,
+        "false_positive": false_positive,
     }
 
 
-def _print_analysis(analysis: dict) -> None:
+def _print_analysis(analysis: dict[str, Any]) -> None:
     """Print a human-readable summary of analyze_results() output."""
     print(f"\nExperiment config hash: {analysis['config_hash']}")
     print(f"Total pairs: {analysis['total_pairs']}")
+    if not analysis.get("gated_verdict_valid", True):
+        print(f"GATED VERDICT INVALID: {analysis['invalid_reason']}")
 
-    for stratum in ("simple", "medium"):
+    for stratum in ("combined", "simple", "medium"):
         s = analysis.get(stratum)
         if s is None:
             continue
         print(f"\n[{stratum.upper()}] n={s.get('n_pairs', 0)}")
 
+        paths = s.get("paths", {})
+        if paths:
+            print(
+                "  Paths               "
+                f"terminal={paths['terminal_fastpath']['attempted']}  "
+                f"direct={paths['direct_fullagent']['attempted']}  "
+                f"fallback={paths['fallback_fullagent']['attempted']}  "
+                f"errors={paths['routing_errors']}"
+            )
+
         if "error" in s:
-            print(f"  ERROR: {s['error']}")
-            continue
+            print(f"  Paired gates         —  {s['error']}")
+        else:
+            c = s["completion"]
+            status = (
+                "— INVALID"
+                if c["non_inferior"] is None
+                else "✓ PASS" if c["non_inferior"] else "✗ FAIL"
+            )
+            print(
+                f"  Gate 1 completion  {status}  "
+                f"auto={c['automatic_rate']:.1f}%  forced={c['forced_rate']:.1f}%  "
+                f"RD={c['risk_difference_pp']:.1f}pp  CI_lower={c['ci_lower_pp']:.1f}pp"
+            )
 
-        c = s["completion"]
-        status = "✓ PASS" if c["non_inferior"] else "✗ FAIL"
-        print(
-            f"  Gate 1 completion  {status}  "
-            f"auto={c['automatic_rate']:.1f}%  forced={c['forced_rate']:.1f}%  "
-            f"RD={c['risk_difference_pp']:.1f}pp  CI_lower={c['ci_lower_pp']:.1f}pp"
-        )
-
-        cs = s["cost_savings"]
-        status2 = "✓ PASS" if cs["significantly_positive"] else "✗ FAIL"
-        saving_pct = cs["observed_saving_frac"] * 100
-        print(
-            f"  Gate 2 cost saving {status2}  "
-            f"saving={saving_pct:.1f}%  "
-            f"({cs['total_auto_calls']} vs {cs['total_forced_calls']} calls)"
-        )
+            cs = s["cost_savings"]
+            status2 = (
+                "— INVALID"
+                if cs["significantly_positive"] is None
+                else "✓ PASS" if cs["significantly_positive"] else "✗ FAIL"
+            )
+            saving_pct = cs["observed_saving_frac"] * 100
+            print(
+                f"  Gate 2 cost saving {status2}  "
+                f"saving={saving_pct:.1f}%  "
+                f"({cs['total_auto_calls']} vs {cs['total_forced_calls']} calls)"
+            )
 
         fp = s.get("false_positive")
         if fp is None:
             print("  Gate 3 false-pos   —  no terminal FastPath attempts")
         else:
-            status3 = "✓ PASS" if fp["acceptable"] else "✗ FAIL"
+            status3 = (
+                "— INVALID"
+                if fp["acceptable"] is None
+                else "✓ PASS" if fp["acceptable"] else "✗ FAIL"
+            )
             print(
                 f"  Gate 3 false-pos   {status3}  "
                 f"n={fp['terminal_attempts']}  fp={fp['false_positives']}  "
@@ -620,6 +1196,12 @@ def main() -> int:
         help="Random seed for AB/BA order assignment",
     )
     parser.add_argument(
+        "--task-id",
+        action="append",
+        default=[],
+        help="Run only this task id; repeat for multiple tasks",
+    )
+    parser.add_argument(
         "--max-tasks",
         type=int,
         help="Maximum number of tasks to run (for testing)",
@@ -639,6 +1221,14 @@ def main() -> int:
         action="store_true",
         help="Skip fixture preflight checks (only safe when suite was pre-verified)",
     )
+    parser.add_argument(
+        "--allow-unsealed",
+        action="store_true",
+        help=(
+            "Permit a suite with no .sealed.json sidecar for disposable fake or "
+            "exploratory calibration; never use for formal gated conclusions"
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -649,9 +1239,11 @@ def main() -> int:
         model=args.model,
         reasoning_effort=args.reasoning_effort,
         order_seed=args.order_seed,
+        task_ids=tuple(args.task_id),
         max_tasks=args.max_tasks,
         calibration_only=args.calibration_only,
         skip_preflight=args.skip_preflight,
+        allow_unsealed=args.allow_unsealed,
     )
 
     print(f"Experiment config hash: {config.hash()}")
@@ -662,6 +1254,7 @@ def main() -> int:
         print(f"\nCompleted {len(results)} paired runs")
     else:
         # Load existing results
+        validate_saved_config(config)
         results_path = config.output_dir / "paired_runs.jsonl"
         if not results_path.exists():
             print(f"Error: No results found at {results_path}", file=sys.stderr)
@@ -672,7 +1265,7 @@ def main() -> int:
     # Analyze and report
     analysis = analyze_results(config, results)
     analysis_path = config.output_dir / "analysis.json"
-    analysis_path.write_text(json.dumps(analysis, indent=2))
+    save_analysis(analysis_path, analysis)
 
     _print_analysis(analysis)
     print(f"\nFull analysis saved to: {analysis_path}")

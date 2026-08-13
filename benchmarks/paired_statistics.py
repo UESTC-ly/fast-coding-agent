@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Literal
 
 import numpy as np
 from scipy import stats
@@ -141,8 +140,16 @@ def paired_risk_difference_ci(
 
     # Count discordant pairs for paired SE
     # p10 = auto=1, forced=0; p01 = auto=0, forced=1
-    n_10 = sum(1 for a, f in zip(automatic_successes, forced_successes) if a and not f)
-    n_01 = sum(1 for a, f in zip(automatic_successes, forced_successes) if not a and f)
+    n_10 = sum(
+        1
+        for a, f in zip(automatic_successes, forced_successes, strict=True)
+        if a and not f
+    )
+    n_01 = sum(
+        1
+        for a, f in zip(automatic_successes, forced_successes, strict=True)
+        if not a and f
+    )
 
     p_10 = n_10 / n
     p_01 = n_01 / n
@@ -291,12 +298,19 @@ def exact_binomial_fp_upper_bound(
     observed_rate = n_false_positives / n_terminal_fastpath
 
     # Clopper-Pearson upper bound: single-sided
-    # Use beta distribution: upper = Beta_inv(1 - alpha; k+1, n-k+1)
+    # Use beta distribution: upper = Beta_inv(1 - alpha; k+1, n-k)
     # where k = n_false_positives, n = n_terminal_fastpath
     #
-    # scipy.stats.beta.ppf(1 - alpha, a=k+1, b=n-k+1)
+    # scipy.stats.beta.ppf(1 - alpha, a=k+1, b=n-k)
     alpha = 1 - confidence_level
-    ci_upper = stats.beta.ppf(1 - alpha, a=n_false_positives + 1, b=n_terminal_fastpath - n_false_positives + 1)
+    if n_false_positives == n_terminal_fastpath:
+        ci_upper = 1.0
+    else:
+        ci_upper = stats.beta.ppf(
+            1 - alpha,
+            a=n_false_positives + 1,
+            b=n_terminal_fastpath - n_false_positives,
+        )
 
     # Edge case: if all succeed (k=0), beta.ppf can return NaN; use alternative formula
     if n_false_positives == 0:
@@ -524,4 +538,3 @@ def terminal_fastpath_false_positive_upper_bound(
         confidence_level=confidence_level,
     )
     return result.ci_upper
-

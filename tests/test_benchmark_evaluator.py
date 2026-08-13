@@ -989,6 +989,15 @@ class TestFocusedScheduling:
         report = bench._build_report(
             [fastpath, direct_full, fallback, routing_error, forced_full], {}
         )
+        assert report["fastpath"] == {
+            "attempted": 2,
+            "completed": 1,
+            "terminal": 1,
+            "direct_fullagent": 1,
+            "upgrades": 1,
+            "routing_errors": 1,
+            "success_rate": 0.5,
+        }
         by_difficulty = report["routing_by_difficulty"]
 
         simple = by_difficulty["simple"]
@@ -1017,6 +1026,17 @@ class TestFocusedScheduling:
         markdown = bench._markdown(report)
         assert "| simple | 3 | 1/1 | 1/1 | 0/1 | 0 | 0 | 2 | 0.667 | n/a |" in markdown
         assert "| complex | 0 | n/a | 0/0 | 0/0 | 0 | 0 | 0 | n/a | 1/1 |" in markdown
+
+    def test_fastpath_completed_requires_behavioral_acceptance(self) -> None:
+        false_positive = _record()
+        false_positive.behavioral_complete = False
+
+        summary = bench._build_report([false_positive], {})["fastpath"]
+
+        assert summary["attempted"] == 1
+        assert summary["terminal"] == 1
+        assert summary["completed"] == 0
+        assert summary["success_rate"] == 0.0
 
     def test_difficulty_report_separates_all_clean_and_measurable_cohorts(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1380,6 +1400,12 @@ class TestTraceDiagnostics:
             trace.mode_used = "fastpath"
             trace.finish_reason = "fastpath_ok"
             trace.finish_summary = "fixed the cache"
+            trace.route_layer = "l1_l2"
+            trace.route_decision = "fastpath"
+            trace.l1_decision = "fastpath"
+            trace.l1_confidence = 0.94
+            trace.l2_override = False
+            trace.l2_reason = ""
             store = TraceStore(results_dir / "trace.db")
             store.write(trace)
             store.close()
@@ -1426,6 +1452,12 @@ class TestTraceDiagnostics:
 
         assert record.agent_success is True
         assert record.error is None
+        assert record.route_layer == "l1_l2"
+        assert record.route_decision == "fastpath"
+        assert record.l1_decision == "fastpath"
+        assert record.l1_confidence == 0.94
+        assert record.l2_override is False
+        assert record.l2_reason == ""
 
 
 # ---------------------------------------------------------------------------

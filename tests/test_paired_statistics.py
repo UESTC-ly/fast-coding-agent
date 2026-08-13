@@ -221,6 +221,16 @@ class TestExactBinomialFPUpperBound:
         assert result.ci_upper < 0.05
         assert result.acceptable is True
 
+    def test_exact_upper_bound_is_conservative_at_five_percent_boundary(self) -> None:
+        """The exact one-sided bound must not pass the 1/92 boundary case."""
+        result = exact_binomial_fp_upper_bound(
+            n_terminal_fastpath=92,
+            n_false_positives=1,
+        )
+
+        assert result.ci_upper == pytest.approx(0.050526, abs=1e-6)
+        assert result.acceptable is False
+
     def test_ten_false_positives_in_100_exceeds_threshold(self) -> None:
         """FP = 10/100 = 10%, upper bound will exceed 5%."""
         result = exact_binomial_fp_upper_bound(

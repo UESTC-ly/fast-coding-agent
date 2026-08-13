@@ -11,22 +11,21 @@ Purpose:
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import tempfile
 from pathlib import Path
-from typing import Any
-from unittest.mock import patch
 
 import pytest
 
+from benchmarks.qqcode_benchmark import RunRecord
 from benchmarks.run_paired_experiment import (
     ExperimentConfig,
     PairedRun,
     assign_orders,
-    save_results,
     load_results,
+    save_results,
 )
-from benchmarks.qqcode_benchmark import RunRecord
-from qqcode.models.protocol import Completion, TextContent, ToolUseContent, Usage
 
 
 def make_fake_record(
@@ -45,7 +44,11 @@ def make_fake_record(
         cycle=1,
         agent_success=passed,
         mode_used="fastpath" if mode == "automatic" and passed else "fullagent",
-        finish_reason="finish" if passed else "max_turns",
+        finish_reason=(
+            "fastpath_ok" if mode == "automatic" and passed
+            else "explicit" if passed
+            else "max_turns"
+        ),
         fastpath_attempted=mode == "automatic",
         fastpath_success=(mode == "automatic" and passed),
         turns_used=2 if passed else 10,
@@ -250,8 +253,12 @@ def test_analyze_results_end_to_end():
     exact_binomial_fp_upper_bound, and main() referenced a non-existent
     'report' key.
     """
-    from benchmarks.run_paired_experiment import analyze_results, _print_analysis
-    import io, contextlib
+    from benchmarks.run_paired_experiment import (
+        _build_plan_receipt,
+        _print_analysis,
+        analyze_results,
+        assign_orders_by_difficulty,
+    )
 
     with tempfile.TemporaryDirectory() as tmpdir:
         output_dir = Path(tmpdir)
@@ -279,7 +286,27 @@ def test_analyze_results_end_to_end():
             for i in range(10)
         ]
 
-        report = analyze_results(config, runs)
+        tasks = [
+            {"id": f"task-{i:03d}", "category": "simple"}
+            for i in range(10)
+        ]
+        orders = assign_orders_by_difficulty(tasks, config.order_seed)
+        plan = _build_plan_receipt(
+            config,
+            tasks,
+            orders,
+            suite_file_sha256="fake-suite-digest",
+            sealed_manifest_sha256="test-seal",
+            sealed_manifest_file_sha256="test-seal-file",
+            seal_approved=True,
+        )
+        for run in runs:
+            assert run.automatic_record is not None
+            assert run.forced_full_record is not None
+            run.order = orders[run.task_id]
+            run.automatic_record.sealed_manifest_sha256 = "test-seal"
+            run.forced_full_record.sealed_manifest_sha256 = "test-seal"
+        report = analyze_results(config, runs, plan)
 
         # Required top-level keys
         assert "config_hash" in report
@@ -290,8 +317,9 @@ def test_analyze_results_end_to_end():
         s = report["simple"]
         assert "completion" in s
         assert "cost_savings" in s
-        # false_positive is None when there are no terminal FastPath attempts
-        assert "false_positive" in s
+        assert s["false_positive"] is not None
+        assert s["false_positive"]["terminal_attempts"] == 8
+        assert s["false_positive"]["false_positives"] == 0
 
         # Completion fields
         c = s["completion"]
@@ -314,6 +342,7 @@ def test_analyze_results_end_to_end():
         output = buf.getvalue()
         assert "Gate 1 completion" in output
         assert "Gate 2 cost saving" in output
+        assert "Gate 3 false-pos" in output
 
         print("✓ analyze_results() end-to-end OK")
 

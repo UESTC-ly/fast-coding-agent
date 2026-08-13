@@ -13,6 +13,7 @@ from benchmarks.sealed_protocol import (
     load_sealed_manifest,
     seal_suite,
     verify_sealed_manifest,
+    verify_sealed_tasks,
 )
 
 
@@ -41,6 +42,47 @@ class TestDigestComputation:
         d2 = compute_suite_digest(tasks_v2, fields)
 
         assert d1 != d2
+
+    def test_default_digest_covers_current_task_contract_and_fixture(self) -> None:
+        base = {
+            "id": "t1",
+            "source_statement": "Fix the visible bug",
+            "allowed_paths": ["src/app.py"],
+            "acceptance_command": ["pytest", "hidden_test.py"],
+            "repository_url": "https://example.invalid/repo.git",
+            "base_commit": "abc123",
+            "category": "simple",
+            "baseline_behavior": "the bug is visible",
+            "target_behavior": "the bug is fixed",
+            "success_criteria": ["new behavior works", "old behavior remains"],
+            "fixture": {
+                "type": "upstream_commit",
+                "fix_commit": "def456",
+                "source_patch_sha256": "a" * 64,
+                "test_patch_sha256": "b" * 64,
+            },
+        }
+
+        for field, replacement in (
+            ("source_statement", "Change a different behavior"),
+            ("allowed_paths", ["src/other.py"]),
+            ("acceptance_command", ["pytest", "different_test.py"]),
+            ("base_commit", "different-base"),
+        ):
+            modified = dict(base)
+            modified[field] = replacement
+            assert compute_suite_digest([base], DEFAULT_IMMUTABLE_FIELDS) != (
+                compute_suite_digest([modified], DEFAULT_IMMUTABLE_FIELDS)
+            )
+
+        modified_fixture = dict(base)
+        modified_fixture["fixture"] = {
+            **base["fixture"],
+            "test_patch_sha256": "c" * 64,
+        }
+        assert compute_suite_digest([base], DEFAULT_IMMUTABLE_FIELDS) != (
+            compute_suite_digest([modified_fixture], DEFAULT_IMMUTABLE_FIELDS)
+        )
 
     def test_digest_ignores_fields_not_in_immutable_set(self) -> None:
         """Runtime overrides do not affect the digest."""
@@ -102,6 +144,28 @@ class TestSealCreation:
         sealed_data = json.loads(sealed_path.read_text())
         assert "suite_sha256" in sealed_data
         assert len(sealed_data["suite_sha256"]) == 64
+
+    def test_seal_suite_supports_manifest_object(self, tmp_path: Path) -> None:
+        manifest = tmp_path / "test.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "tasks": [
+                        {
+                            "id": "t1",
+                            "source_statement": "Fix X",
+                            "category": "simple",
+                        }
+                    ],
+                }
+            )
+        )
+
+        sealed_path = seal_suite(manifest)
+
+        sealed = load_sealed_manifest(sealed_path)
+        assert verify_sealed_manifest(manifest, sealed).digest_match
 
     def test_sealed_file_includes_pre_registered_gates(self, tmp_path: Path) -> None:
         """Default gates are embedded in the sealed manifest."""
@@ -189,6 +253,18 @@ class TestVerification:
 
         assert outcome.digest_match
         assert outcome.current_digest == sealed.suite_sha256
+
+    def test_verify_resolved_composed_tasks(self, tmp_path: Path) -> None:
+        manifest = tmp_path / "suite.json"
+        task = {
+            "id": "t1",
+            "source_statement": "Fix X",
+            "category": "simple",
+        }
+        manifest.write_text(json.dumps({"tasks": [task]}))
+        sealed = load_sealed_manifest(seal_suite(manifest))
+
+        assert verify_sealed_tasks([task], sealed).digest_match
 
     def test_verification_fails_when_statement_changes(self, tmp_path: Path) -> None:
         """Modifying an immutable field breaks the seal."""
