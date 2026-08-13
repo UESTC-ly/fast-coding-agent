@@ -15,6 +15,7 @@ from benchmarks.run_paired_experiment import (
     PreflightError,
     _analyze_stratum,
     _build_plan_receipt,
+    _canonical_digest,
     _claim_output,
     _paired_run_to_dict,
     _select_tasks,
@@ -31,6 +32,12 @@ from benchmarks.run_paired_experiment import (
 )
 from benchmarks.sealed_protocol import seal_suite, seal_tasks
 from qqcode.config import Config, ProviderConfig
+from qqcode.workspace.isolation import (
+    ISOLATION_POLICY,
+    ISOLATION_PROTOCOL,
+    MACOS_BACKEND,
+    IsolationUnavailableError,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -249,7 +256,7 @@ def _analysis_plan(
     config: ExperimentConfig, tasks: list[dict[str, object]]
 ) -> dict[str, object]:
     orders = assign_orders_by_difficulty(tasks, config.order_seed)
-    return _build_plan_receipt(
+    plan = _build_plan_receipt(
         config,
         tasks,
         orders,
@@ -258,6 +265,71 @@ def _analysis_plan(
         sealed_manifest_file_sha256="test-seal-file",
         seal_approved=True,
     )
+    _write_ready_preflight(config, tasks, plan=plan)
+    return plan
+
+
+def _write_ready_preflight(
+    config: ExperimentConfig,
+    tasks: list[dict[str, object]],
+    *,
+    seal: str = "test-seal",
+    plan: dict[str, object] | None = None,
+) -> None:
+    records: list[RunRecord] = []
+    for task in tasks:
+        record = _agent_record(
+            str(task["id"]),
+            mode="preflight",
+            mode_used="preflight",
+            fastpath_attempted=False,
+            complete=True,
+            calls=0,
+        )
+        record.order = "preflight"
+        record.cycle = 0
+        record.finish_reason = "preflight_ready"
+        record.preflight_ready = True
+        record.baseline_failed = True
+        record.reference_passed = True
+        record.sealed_manifest_sha256 = seal
+        record.preflight_plan_sha256 = str(
+            plan.get("plan_sha256", "") if plan else ""
+        )
+        plan_body = plan.get("plan") if plan else None
+        if isinstance(plan_body, dict) and isinstance(
+            plan_body.get("isolation"), dict
+        ):
+            isolation = plan_body["isolation"]
+            record.isolation_attestation = {
+                "status": "preflight_verified",
+                "plan_sha256": record.preflight_plan_sha256,
+                "task_id": record.task_id,
+                "protocol": isolation.get("protocol"),
+                "backend": isolation.get("backend"),
+                "policy_sha256": isolation.get("policy_sha256"),
+                "backend_executable_sha256": isolation.get(
+                    "backend_executable_sha256"
+                ),
+                "host_os_version": isolation.get("host_os_version"),
+                "commands_quiescent": True,
+            }
+        records.append(record)
+    save_preflight_receipts(config, records)
+
+
+_VERIFIED_ISOLATION = {
+    "protocol": ISOLATION_PROTOCOL,
+    "backend": MACOS_BACKEND,
+    "policy": ISOLATION_POLICY,
+    "policy_sha256": "a" * 64,
+    "capability": "verified",
+    "backend_executable_sha256": "d" * 64,
+    "host_os_version": "test-macos",
+    "process_fork": "denied",
+    "network": "denied",
+    "process_info": "self-only",
+}
 
 
 class TestResultSerialization:
@@ -422,7 +494,7 @@ class TestResultSerialization:
 
         assert not (config.output_dir / "plan.json").exists()
 
-    def test_local_artifacts_are_fake_provider_only_before_initialization(
+    def test_local_artifacts_require_verified_os_isolation_before_initialization(
         self, tmp_path: Path
     ) -> None:
         artifacts = tmp_path / "artifacts"
@@ -463,7 +535,175 @@ class TestResultSerialization:
 
         with (
             patch("benchmarks.run_paired_experiment.Config.from_env") as from_env,
-            pytest.raises(ValueError, match="only supported with provider=fake"),
+            patch(
+                "benchmarks.run_paired_experiment.resolve_artifact_isolation",
+                side_effect=IsolationUnavailableError("sandbox unavailable"),
+            ),
+            pytest.raises(IsolationUnavailableError, match="sandbox unavailable"),
+        ):
+            run_experiment(config)
+
+        from_env.assert_not_called()
+        assert (config.output_dir / ".experiment.lock").exists()
+
+    def test_upstream_reference_objects_also_require_isolation_before_provider(
+        self, tmp_path: Path
+    ) -> None:
+        suite = tmp_path / "suite.json"
+        suite.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "tasks": [
+                        {
+                            "id": "upstream-task",
+                            "category": "simple",
+                            "fixture": {
+                                "type": "upstream_commit",
+                                "fix_commit": "deadbeef",
+                            },
+                        }
+                    ],
+                }
+            )
+        )
+        config = ExperimentConfig(
+            suite_path=suite,
+            output_dir=tmp_path / "output",
+            provider="openai",
+            model="gpt-5.6-terra",
+            reasoning_effort="medium",
+            order_seed=42,
+            skip_preflight=True,
+            allow_unsealed=True,
+        )
+
+        with (
+            patch("benchmarks.run_paired_experiment.Config.from_env") as from_env,
+            patch(
+                "benchmarks.run_paired_experiment.resolve_artifact_isolation",
+                side_effect=IsolationUnavailableError("sandbox unavailable"),
+            ),
+            pytest.raises(IsolationUnavailableError, match="sandbox unavailable"),
+        ):
+            run_experiment(config)
+
+        from_env.assert_not_called()
+        assert (config.output_dir / ".experiment.lock").exists()
+
+    def test_verified_isolation_is_frozen_and_propagated_to_real_arms(
+        self, tmp_path: Path
+    ) -> None:
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        (artifacts / "source.patch").write_text("source\n")
+        (artifacts / "hidden.patch").write_text("hidden\n")
+        suite = tmp_path / "suite.json"
+        suite.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "tasks": [
+                        {
+                            "id": "isolated-task",
+                            "category": "simple",
+                            "fixture": {
+                                "type": "local_artifact",
+                                "source_patch_file": "artifacts/source.patch",
+                                "test_patch_file": "artifacts/hidden.patch",
+                                "source_patch_sha256": "source-hash",
+                                "test_patch_sha256": "hidden-hash",
+                            },
+                        }
+                    ],
+                }
+            )
+        )
+        config = ExperimentConfig(
+            suite_path=suite,
+            output_dir=tmp_path / "output",
+            provider="openai",
+            model="gpt-5.6-terra",
+            reasoning_effort="medium",
+            order_seed=42,
+            skip_preflight=True,
+            allow_unsealed=True,
+        )
+        isolation = MagicMock()
+        isolation.receipt.return_value = _VERIFIED_ISOLATION
+
+        with (
+            patch(
+                "benchmarks.run_paired_experiment.resolve_artifact_isolation",
+                return_value=isolation,
+            ) as resolve,
+            patch(
+                "benchmarks.run_paired_experiment.Config.from_env",
+                return_value=_FAKE_CONFIG,
+            ),
+            patch(
+                "benchmarks.run_paired_experiment.execute_paired_run",
+                return_value=PairedRun(
+                    task_id="isolated-task", difficulty="simple", order="AB"
+                ),
+            ) as execute,
+        ):
+            run_experiment(config)
+
+        resolve.assert_called_once()
+        protected = set(resolve.call_args.kwargs["protected_paths"])
+        assert {suite, artifacts / "source.patch", artifacts / "hidden.patch"} <= protected
+        receipt = json.loads((config.output_dir / "plan.json").read_text())
+        assert receipt["plan"]["schema_version"] == 2
+        assert receipt["plan"]["isolation"] == _VERIFIED_ISOLATION
+        assert receipt["plan"]["suite"][
+            "requires_evaluator_isolation"
+        ] is True
+        assert execute.call_args.kwargs["command_isolation"] is isolation
+        assert execute.call_args.kwargs["isolation_plan_sha256"] == (
+            receipt["plan_sha256"]
+        )
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("task_id", "../escape"), ("runtime_key", "../../venv")],
+    )
+    def test_manifest_path_components_fail_before_claim_and_provider(
+        self, tmp_path: Path, field: str, value: str
+    ) -> None:
+        task_id = value if field == "task_id" else "safe-task"
+        runtime_key = value if field == "runtime_key" else "safe-runtime"
+        suite = tmp_path / "suite.json"
+        suite.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "tasks": [
+                        {
+                            "id": task_id,
+                            "category": "simple",
+                            "fixture": {
+                                "type": "upstream_commit",
+                                "runtime_key": runtime_key,
+                            },
+                        }
+                    ],
+                }
+            )
+        )
+        config = ExperimentConfig(
+            suite_path=suite,
+            output_dir=tmp_path / "output",
+            provider="fake",
+            model="fake-model",
+            reasoning_effort="none",
+            order_seed=42,
+            allow_unsealed=True,
+        )
+
+        with (
+            patch("benchmarks.run_paired_experiment.Config.from_env") as from_env,
+            pytest.raises(ValueError, match="must contain only"),
         ):
             run_experiment(config)
 
@@ -609,6 +849,7 @@ class TestResultSerialization:
             automatic_record=auto,
             forced_full_record=forced,
         )
+        _write_ready_preflight(config, [task], plan=plan)
 
         analysis = analyze_results(config, [run], plan)
 
@@ -710,6 +951,54 @@ class TestResultSerialization:
             call.kwargs["sealed_manifest_sha256"] == "sealed-suite-digest"
             for call in run_one.call_args_list
         )
+
+    def test_isolated_run_refuses_runtime_install_before_loading_fixture(
+        self, tmp_path: Path
+    ) -> None:
+        config = ExperimentConfig(
+            suite_path=tmp_path / "suite.json",
+            output_dir=tmp_path / "output",
+            provider="openai",
+            model="gpt-5.6-terra",
+            reasoning_effort="medium",
+            order_seed=42,
+        )
+        isolation = MagicMock()
+
+        with (
+            patch(
+                "benchmarks.run_paired_experiment._ensure_venv",
+                side_effect=RuntimeError("pre-provisioned runtime required"),
+            ) as ensure,
+            patch(
+                "benchmarks.run_paired_experiment._fetch_fixture"
+            ) as fetch,
+        ):
+            run = execute_paired_run(
+                {
+                    "id": "isolated-runtime",
+                    "category": "simple",
+                    "fixture": {"runtime_key": "runtime"},
+                },
+                "AB",
+                config,
+                MagicMock(),
+                _FAKE_CONFIG,
+                config.output_dir,
+                command_isolation=isolation,
+            )
+
+        ensure.assert_called_once_with(
+            {
+                "id": "isolated-runtime",
+                "category": "simple",
+                "fixture": {"runtime_key": "runtime"},
+            },
+            config.output_dir / "venvs",
+            allow_create=False,
+        )
+        fetch.assert_not_called()
+        assert "pre-provisioned runtime required" in run.automatic_error
 
     def test_composed_sealed_suite_passes_all_pre_call_guards(
         self, tmp_path: Path
@@ -902,6 +1191,436 @@ def _agent_record(
 
 
 class TestPairedAnalysisPaths:
+    def test_legacy_real_plan_without_fixture_provenance_is_descriptive_only(
+        self, tmp_path: Path
+    ) -> None:
+        config = ExperimentConfig(
+            suite_path=tmp_path / "suite.json",
+            output_dir=tmp_path / "output",
+            provider="openai",
+            model="gpt-5.6-terra",
+            reasoning_effort="medium",
+            order_seed=42,
+        )
+        task = {"id": "legacy", "category": "simple"}
+        plan = _analysis_plan(config, [task])
+        order = assign_orders_by_difficulty([task], config.order_seed)["legacy"]
+        suite = plan["plan"]["suite"]
+        del suite["fixture_types"]
+        del suite["planned_strata"]
+        del suite["formal_schedule_complete"]
+        plan["plan_sha256"] = _canonical_digest(plan["plan"])
+        run = PairedRun(
+            task_id="legacy",
+            difficulty="simple",
+            order=order,
+            automatic_record=_agent_record(
+                "legacy",
+                mode="automatic",
+                mode_used="fastpath",
+                fastpath_attempted=True,
+                complete=True,
+                calls=1,
+            ),
+            forced_full_record=_agent_record(
+                "legacy",
+                mode="full",
+                mode_used="fullagent",
+                fastpath_attempted=False,
+                complete=True,
+                calls=2,
+            ),
+        )
+
+        analysis = analyze_results(config, [run], plan)
+
+        assert analysis["formal_eligible"] is False
+        assert analysis["gated_verdict_valid"] is False
+
+    def test_missing_preflight_receipt_invalidates_formal_gates(
+        self, tmp_path: Path
+    ) -> None:
+        config = ExperimentConfig(
+            suite_path=tmp_path / "suite.json",
+            output_dir=tmp_path / "output",
+            provider="openai",
+            model="gpt-5.6-terra",
+            reasoning_effort="medium",
+            order_seed=42,
+        )
+        task = {"id": "missing-preflight", "category": "simple"}
+        plan = _analysis_plan(config, [task])
+        order = assign_orders_by_difficulty([task], config.order_seed)[
+            "missing-preflight"
+        ]
+        (config.output_dir / "preflight_receipts.jsonl").unlink()
+        run = PairedRun(
+            task_id="missing-preflight",
+            difficulty="simple",
+            order=order,
+            automatic_record=_agent_record(
+                "missing-preflight",
+                mode="automatic",
+                mode_used="fastpath",
+                fastpath_attempted=True,
+                complete=True,
+                calls=1,
+            ),
+            forced_full_record=_agent_record(
+                "missing-preflight",
+                mode="full",
+                mode_used="fullagent",
+                fastpath_attempted=False,
+                complete=True,
+                calls=2,
+            ),
+        )
+
+        analysis = analyze_results(config, [run], plan)
+
+        assert analysis["gate_validity"] == {
+            "completion_and_cost": False,
+            "false_positive": False,
+        }
+        assert analysis["receipt_contract_audit"]["preflight_errors"] == [
+            "missing preflight receipt"
+        ]
+
+    def test_preflight_from_another_plan_or_isolation_is_rejected(
+        self, tmp_path: Path
+    ) -> None:
+        config = ExperimentConfig(
+            suite_path=tmp_path / "suite.json",
+            output_dir=tmp_path / "output",
+            provider="openai",
+            model="gpt-5.6-terra",
+            reasoning_effort="medium",
+            order_seed=42,
+        )
+        task = {"id": "preflight-bound", "category": "simple"}
+        orders = assign_orders_by_difficulty([task], config.order_seed)
+        plan = _build_plan_receipt(
+            config,
+            [task],
+            orders,
+            suite_file_sha256="suite-file",
+            sealed_manifest_sha256="test-seal",
+            sealed_manifest_file_sha256="seal-file",
+            seal_approved=True,
+            requires_evaluator_isolation=True,
+            isolation=_VERIFIED_ISOLATION,
+        )
+        _write_ready_preflight(config, [task], plan=plan)
+        receipt_path = config.output_dir / "preflight_receipts.jsonl"
+        receipt = json.loads(receipt_path.read_text())
+        receipt["preflight_plan_sha256"] = "f" * 64
+        receipt["isolation_attestation"]["policy_sha256"] = "e" * 64
+        receipt_path.write_text(json.dumps(receipt) + "\n")
+
+        analysis = analyze_results(config, [], plan)
+
+        assert analysis["gate_validity"] == {
+            "completion_and_cost": False,
+            "false_positive": False,
+        }
+        assert analysis["receipt_contract_audit"]["preflight_errors"] == [
+            "preflight-bound: preflight plan digest mismatch",
+            "preflight-bound: preflight isolation policy_sha256 mismatch",
+        ]
+
+    def test_below_ninety_percent_clean_coverage_invalidates_paired_gates(
+        self, tmp_path: Path
+    ) -> None:
+        config = ExperimentConfig(
+            suite_path=tmp_path / "suite.json",
+            output_dir=tmp_path / "output",
+            provider="openai",
+            model="gpt-5.6-terra",
+            reasoning_effort="medium",
+            order_seed=42,
+        )
+        tasks = [
+            {
+                "id": f"simple-{index}",
+                "category": "simple",
+                "fixture": {"type": "local_artifact"},
+            }
+            for index in range(60)
+        ] + [
+            {
+                "id": f"medium-{index}",
+                "category": "medium",
+                "fixture": {"type": "local_artifact"},
+            }
+            for index in range(60)
+        ]
+        orders = assign_orders_by_difficulty(tasks, config.order_seed)
+        plan = _build_plan_receipt(
+            config,
+            tasks,
+            orders,
+            suite_file_sha256="suite-file",
+            sealed_manifest_sha256="test-seal",
+            sealed_manifest_file_sha256="seal-file",
+            seal_approved=True,
+            requires_evaluator_isolation=True,
+            isolation=_VERIFIED_ISOLATION,
+        )
+        _write_ready_preflight(config, tasks, plan=plan)
+        runs = []
+        for task in tasks:
+            simple_index = (
+                int(str(task["id"]).split("-")[1])
+                if task["category"] == "simple"
+                else -1
+            )
+            incident = "provider" if simple_index >= 6 else None
+            order = orders[str(task["id"])]
+            auto = _agent_record(
+                str(task["id"]),
+                mode="automatic",
+                mode_used="fastpath",
+                fastpath_attempted=True,
+                complete=incident is None,
+                calls=1,
+                incident=incident,
+            )
+            forced = _agent_record(
+                str(task["id"]),
+                mode="full",
+                mode_used="fullagent",
+                fastpath_attempted=False,
+                complete=incident is None,
+                calls=2,
+                incident=incident,
+            )
+            for record, arm in ((auto, "automatic"), (forced, "full")):
+                record.order = order
+                record.isolation_attestation = {
+                    "status": "verified",
+                    "plan_sha256": plan["plan_sha256"],
+                    "arm_id": f"{task['id']}:{arm}:{order}",
+                    "protocol": ISOLATION_PROTOCOL,
+                    "backend": MACOS_BACKEND,
+                    "policy_sha256": "a" * 64,
+                    "backend_executable_sha256": "d" * 64,
+                    "host_os_version": "test-macos",
+                    "candidate_sha256": "b" * 64,
+                    "evaluated_candidate_sha256": "b" * 64,
+                    "generation_closed_before_evaluation": True,
+                    "standalone_git": True,
+                }
+            runs.append(
+                PairedRun(
+                    task_id=str(task["id"]),
+                    difficulty=str(task["category"]),
+                    order=order,
+                    automatic_record=auto,
+                    forced_full_record=forced,
+                )
+            )
+
+        analysis = analyze_results(config, runs, plan)
+
+        assert analysis["paired_clean_coverage"]["simple"]["rate"] == 0.1
+        assert analysis["paired_clean_coverage"]["medium"]["rate"] == 1.0
+        assert analysis["formal_eligible"] is True
+        assert analysis["gate_validity"]["completion_and_cost"] is False
+        assert analysis["gate_validity"]["false_positive"] is True
+        assert "paired-clean coverage below 90%" in analysis["invalid_reason"]
+
+        for run in runs:
+            if (
+                run.difficulty == "simple"
+                and int(run.task_id.split("-")[1]) < 54
+            ):
+                assert run.automatic_record is not None
+                assert run.forced_full_record is not None
+                run.automatic_record.incident_type = None
+                run.forced_full_record.incident_type = None
+        analysis = analyze_results(config, runs, plan)
+
+        assert analysis["paired_clean_coverage"]["simple"]["rate"] == 0.9
+        assert analysis["gate_validity"]["completion_and_cost"] is True
+
+    def test_incident_only_batch_has_no_valid_gate_verdict(
+        self, tmp_path: Path
+    ) -> None:
+        config = ExperimentConfig(
+            suite_path=tmp_path / "suite.json",
+            output_dir=tmp_path / "output",
+            provider="openai",
+            model="gpt-5.6-terra",
+            reasoning_effort="medium",
+            order_seed=42,
+        )
+        task = {"id": "incident", "category": "simple"}
+        plan = _analysis_plan(config, [task])
+        order = assign_orders_by_difficulty([task], config.order_seed)["incident"]
+        run = PairedRun(
+            task_id="incident",
+            difficulty="simple",
+            order=order,
+            automatic_record=_agent_record(
+                "incident",
+                mode="automatic",
+                mode_used="fastpath",
+                fastpath_attempted=True,
+                complete=False,
+                calls=1,
+                incident="environment",
+            ),
+            forced_full_record=_agent_record(
+                "incident",
+                mode="full",
+                mode_used="fullagent",
+                fastpath_attempted=False,
+                complete=False,
+                calls=1,
+                incident="environment",
+            ),
+        )
+
+        analysis = analyze_results(config, [run], plan)
+
+        assert analysis["gated_verdict_valid"] is False
+        assert analysis["gate_validity"] == {
+            "completion_and_cost": False,
+            "false_positive": False,
+        }
+        assert "not eligible for formal gates" in analysis["invalid_reason"]
+
+    def test_verified_isolation_attestations_are_required_by_formal_plan(
+        self, tmp_path: Path
+    ) -> None:
+        config = ExperimentConfig(
+            suite_path=tmp_path / "suite.json",
+            output_dir=tmp_path / "output",
+            provider="openai",
+            model="gpt-5.6-terra",
+            reasoning_effort="medium",
+            order_seed=42,
+        )
+        task = {"id": "isolated", "category": "simple"}
+        orders = assign_orders_by_difficulty([task], config.order_seed)
+        plan = _build_plan_receipt(
+            config,
+            [task],
+            orders,
+            suite_file_sha256="suite-file",
+            sealed_manifest_sha256="test-seal",
+            sealed_manifest_file_sha256="seal-file",
+            seal_approved=True,
+            requires_evaluator_isolation=True,
+            isolation=_VERIFIED_ISOLATION,
+        )
+        auto = _agent_record(
+            "isolated",
+            mode="automatic",
+            mode_used="fastpath",
+            fastpath_attempted=True,
+            complete=True,
+            calls=1,
+        )
+        forced = _agent_record(
+            "isolated",
+            mode="full",
+            mode_used="fullagent",
+            fastpath_attempted=False,
+            complete=True,
+            calls=2,
+        )
+        order = orders["isolated"]
+        for record, arm in ((auto, "automatic"), (forced, "full")):
+            record.order = order
+            record.isolation_attestation = {
+                "status": "verified",
+                "plan_sha256": plan["plan_sha256"],
+                "arm_id": f"isolated:{arm}:{order}",
+                "protocol": ISOLATION_PROTOCOL,
+                "backend": MACOS_BACKEND,
+                "policy_sha256": "a" * 64,
+                "backend_executable_sha256": "d" * 64,
+                "host_os_version": "test-macos",
+                "candidate_sha256": "b" * 64,
+                "evaluated_candidate_sha256": "b" * 64,
+                "generation_closed_before_evaluation": True,
+                "standalone_git": True,
+            }
+        run = PairedRun(
+            task_id="isolated",
+            difficulty="simple",
+            order=order,
+            automatic_record=auto,
+            forced_full_record=forced,
+        )
+        _write_ready_preflight(config, [task], plan=plan)
+
+        analysis = analyze_results(config, [run], plan)
+
+        assert analysis["formal_eligible"] is False
+        assert analysis["gate_validity"] == {
+            "completion_and_cost": False,
+            "false_positive": False,
+        }
+        assert analysis["receipt_contract_audit"]["is_valid"] is True
+
+    def test_missing_automatic_isolation_attestation_invalidates_all_gates(
+        self, tmp_path: Path
+    ) -> None:
+        config = ExperimentConfig(
+            suite_path=tmp_path / "suite.json",
+            output_dir=tmp_path / "output",
+            provider="openai",
+            model="gpt-5.6-terra",
+            reasoning_effort="medium",
+            order_seed=42,
+        )
+        task = {"id": "isolated", "category": "simple"}
+        orders = assign_orders_by_difficulty([task], config.order_seed)
+        plan = _build_plan_receipt(
+            config,
+            [task],
+            orders,
+            suite_file_sha256="suite-file",
+            sealed_manifest_sha256="test-seal",
+            sealed_manifest_file_sha256="seal-file",
+            seal_approved=True,
+            requires_evaluator_isolation=True,
+            isolation=_VERIFIED_ISOLATION,
+        )
+        run = PairedRun(
+            task_id="isolated",
+            difficulty="simple",
+            order=orders["isolated"],
+            automatic_record=_agent_record(
+                "isolated",
+                mode="automatic",
+                mode_used="fastpath",
+                fastpath_attempted=True,
+                complete=True,
+                calls=1,
+            ),
+            forced_full_record=_agent_record(
+                "isolated",
+                mode="full",
+                mode_used="fullagent",
+                fastpath_attempted=False,
+                complete=True,
+                calls=2,
+            ),
+        )
+
+        analysis = analyze_results(config, [run], plan)
+
+        assert analysis["gate_validity"] == {
+            "completion_and_cost": False,
+            "false_positive": False,
+        }
+        assert analysis["receipt_contract_audit"]["automatic_errors"] == [
+            "isolated: missing evaluator isolation attestation"
+        ]
+
     def test_missing_plan_never_self_certifies_from_actual_results(
         self, tmp_path: Path
     ) -> None:
@@ -1030,9 +1749,9 @@ class TestPairedAnalysisPaths:
 
         assert analysis["gate_validity"] == {
             "completion_and_cost": False,
-            "false_positive": True,
+            "false_positive": False,
         }
-        assert analysis["combined"]["false_positive"]["acceptable"] is False
+        assert analysis["combined"]["false_positive"]["acceptable"] is None
         assert analysis["paired_arm_audit"]["missing_ids"] == [
             "terminal:forced_full"
         ]

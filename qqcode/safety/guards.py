@@ -17,7 +17,7 @@ class PathGuard:
         r"\.\.(/|$)",  # Parent directory traversal
         r"^/",  # Absolute paths
         r"~",  # Home expansion
-        r"\.git/",  # Git internals
+        r"(^|/)\.git($|/)",  # Git internals
         r"\.ssh/",  # SSH keys
         r"\.aws/",  # Cloud credentials
         r"\.env",  # Environment files

@@ -17,17 +17,25 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
 from qqcode.memory.trace import TraceRecord, TraceStore
 from qqcode.models.errors import StructuredOutputError
 from qqcode.models.protocol import CostLedger
+from qqcode.workspace.isolation import (
+    ISOLATION_PROTOCOL,
+    MACOS_BACKEND,
+    IsolationUnavailableError,
+    resolve_artifact_isolation,
+)
 
 _BENCH = Path(__file__).resolve().parent.parent / "benchmarks" / "qqcode_benchmark.py"
 
@@ -709,7 +717,7 @@ class TestRunnerNeverStartedIsAnIncident:
         record = self._applied("acceptance: OK\n", passed=True)
 
         assert record.incident_type is None
-        assert record.behavioral_complete is True
+        assert record.behavioral_complete is True, record.acceptance_output
 
     def test_a_conflict_still_wins_over_the_environment_branch(
         self, workspace: Path
@@ -819,7 +827,7 @@ class TestFailedCandidateEvaluation:
 
         assert record.finish_reason == "max_turns"
         assert record.agent_success is False
-        assert record.behavioral_complete is True
+        assert record.behavioral_complete is True, record.acceptance_output
 
     def test_run_one_compares_marker_free_candidate_failure_with_baseline(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -849,6 +857,8 @@ class TestFailedCandidateEvaluation:
                 turns_used=0,
                 ledger=CostLedger(),
                 error=None,
+                command_isolation_verified=True,
+                standalone_git_verified=True,
             ), 1.0
 
         seen: list[Path] = []
@@ -893,6 +903,293 @@ class TestFailedCandidateEvaluation:
         assert len(seen) == 2
         assert record.behavioral_complete is False
         assert record.incident_type is None
+
+
+class TestIsolatedEvaluatorTiming:
+    def test_preflight_receipt_binds_plan_and_isolation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Cache:
+            def checkout(self, _url: str, _commit: str, dest: Path) -> None:
+                dest.mkdir(parents=True)
+                (dest / "app.py").write_text("VALUE = 1\n")
+
+        isolation = MagicMock(spec=bench.ArtifactCommandIsolation)
+        isolation.verified = True
+        isolation.protocol = ISOLATION_PROTOCOL
+        isolation.backend = MACOS_BACKEND
+        isolation.policy_sha256 = "a" * 64
+        isolation.assert_quiescent.return_value = True
+        isolation.receipt.return_value = {
+            "backend_executable_sha256": "d" * 64,
+            "host_os_version": "test-macos",
+        }
+        monkeypatch.setattr(
+            bench,
+            "_verify_fixture",
+            lambda *_args: bench.FixtureVerification(
+                baseline_failed=True,
+                reference_passed=True,
+                ready=True,
+                baseline_output="failed",
+                reference_output="passed",
+            ),
+        )
+
+        record = bench._run_one(
+            task={
+                "id": "preflight-isolated",
+                "category": "simple",
+                "repository_url": "unused",
+                "base_commit": "unused",
+                "fixture": {},
+            },
+            fixture=bench.FixtureMaterial(
+                test_patch="hidden",
+                source_patch="reference",
+                agent_statement="fix",
+            ),
+            mode_label="preflight",
+            order="preflight",
+            cycle=0,
+            cache=Cache(),
+            venv_python=Path(sys.executable),
+            run_dir=tmp_path / "preflight",
+            config=object(),
+            execute=False,
+            sealed_manifest_sha256="seal",
+            command_isolation=isolation,
+            isolation_plan_sha256="e" * 64,
+        )
+
+        assert record.preflight_plan_sha256 == "e" * 64
+        assert record.isolation_attestation == {
+            "status": "preflight_verified",
+            "plan_sha256": "e" * 64,
+            "task_id": "preflight-isolated",
+            "protocol": ISOLATION_PROTOCOL,
+            "backend": MACOS_BACKEND,
+            "policy_sha256": "a" * 64,
+            "backend_executable_sha256": "d" * 64,
+            "host_os_version": "test-macos",
+            "commands_quiescent": True,
+        }
+
+    def test_candidate_freeze_rejects_special_files(self, tmp_path: Path) -> None:
+        root = tmp_path / "candidate"
+        root.mkdir()
+        (root / "app.py").write_text("VALUE = 1\n")
+        fifo = root / "agent-fifo"
+        fifo.touch()
+        fifo.unlink()
+        os.mkfifo(fifo)
+
+        with pytest.raises(RuntimeError, match="unsupported special file"):
+            bench._candidate_tree_sha256(root)
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt backend")
+    def test_forkless_generation_to_hidden_acceptance_e2e(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Cache:
+            def checkout(self, _url: str, _commit: str, dest: Path) -> None:
+                dest.mkdir(parents=True)
+                (dest / "app.py").write_text("def value():\n    return 1\n")
+
+        def fake_run_qqcode(
+            statement: str,
+            workspace: Path,
+            mode: str,
+            config: Any,
+            results_dir: Path,
+            **kwargs: Any,
+        ) -> tuple[Any, float]:
+            del statement, mode, config, results_dir
+            candidate = workspace.parent / "agent-shadow"
+            candidate.mkdir()
+            (candidate / "app.py").write_text("def value():\n    return 2\n")
+            kwargs["on_candidate"](candidate)
+            return SimpleNamespace(
+                success=True,
+                mode_used="fastpath",
+                finish_reason="fastpath_ok",
+                turns_used=0,
+                ledger=CostLedger(),
+                error=None,
+                command_isolation_verified=True,
+                standalone_git_verified=True,
+            ), 1.0
+
+        output = tmp_path / "output"
+        hidden_artifact = tmp_path / "hidden.patch"
+        hidden_patch = (
+            "diff --git a/test_hidden.py b/test_hidden.py\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/test_hidden.py\n"
+            "@@ -0,0 +1,6 @@\n"
+            "+import unittest\n"
+            "+import app\n"
+            "+class HiddenTest(unittest.TestCase):\n"
+            "+    def test_value(self):\n"
+            "+        self.assertEqual(app.value(), 2)\n"
+            "+\n"
+        )
+        hidden_artifact.write_text(hidden_patch)
+        try:
+            isolation = resolve_artifact_isolation(
+                output_root=output,
+                protected_paths=(hidden_artifact,),
+                runtime_roots=(
+                    Path(os.path.realpath(sys.executable)).parent.parent,
+                ),
+            )
+        except IsolationUnavailableError as exc:
+            pytest.skip(
+                f"Seatbelt capability unavailable in this host context: {exc}"
+            )
+        monkeypatch.setattr(bench, "_run_qqcode", fake_run_qqcode)
+
+        record = bench._run_one(
+            task={
+                "id": "isolated-e2e",
+                "category": "simple",
+                "repository_url": "unused",
+                "base_commit": "unused",
+                "acceptance_command": [
+                    "{python}",
+                    "-B",
+                    "-m",
+                    "unittest",
+                    "-q",
+                    "test_hidden.py",
+                ],
+                "fixture": {},
+            },
+            fixture=bench.FixtureMaterial(
+                test_patch=hidden_patch,
+                source_patch="",
+                agent_statement="make value return two",
+            ),
+            mode_label="automatic",
+            order="AB",
+            cycle=1,
+            cache=Cache(),
+            venv_python=Path(os.path.realpath(sys.executable)),
+            run_dir=output / "run",
+            config=object(),
+            execute=True,
+            command_isolation=isolation,
+            isolation_plan_sha256="e" * 64,
+        )
+
+        assert record.behavioral_complete is True, record.acceptance_output
+        assert "OK" in record.acceptance_output
+        assert record.isolation_attestation["candidate_sha256"] == (
+            record.isolation_attestation["evaluated_candidate_sha256"]
+        )
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt backend")
+    def test_hidden_evaluation_starts_after_generation_returns(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Cache:
+            def checkout(self, _url: str, _commit: str, dest: Path) -> None:
+                dest.mkdir(parents=True)
+                (dest / "answer.txt").write_text("baseline\n")
+
+        timeline: list[str] = []
+
+        def fake_run_qqcode(
+            statement: str,
+            workspace: Path,
+            mode: str,
+            config: Any,
+            results_dir: Path,
+            **kwargs: Any,
+        ) -> tuple[Any, float]:
+            del statement, mode, config, results_dir
+            candidate = workspace.parent / "agent-shadow"
+            candidate.mkdir()
+            (candidate / "answer.txt").write_text("fixed\n")
+            kwargs["on_candidate"](candidate)
+            assert timeline == []
+            timeline.append("generation-returned")
+            return SimpleNamespace(
+                success=True,
+                mode_used="fastpath",
+                finish_reason="fastpath_ok",
+                turns_used=0,
+                ledger=CostLedger(),
+                error=None,
+                command_isolation_verified=True,
+                standalone_git_verified=True,
+            ), 1.0
+
+        def fake_acceptance(
+            _task: dict[str, Any],
+            candidate: Path,
+            _patch: str,
+            _python: Path,
+            _isolation: Any,
+        ) -> Any:
+            assert timeline == ["generation-returned"]
+            assert candidate.name == "frozen_candidate"
+            assert (candidate / "answer.txt").read_text() == "fixed\n"
+            timeline.append("hidden-evaluated")
+            return bench.AcceptanceOutcome(passed=True, output="1 passed")
+
+        isolation = MagicMock(spec=bench.ArtifactCommandIsolation)
+        isolation.verified = True
+        isolation.protocol = ISOLATION_PROTOCOL
+        isolation.backend = MACOS_BACKEND
+        isolation.policy_sha256 = "a" * 64
+        isolation.assert_quiescent.return_value = True
+        isolation.receipt.return_value = {
+            "backend_executable_sha256": "d" * 64,
+            "host_os_version": "test-macos",
+        }
+        monkeypatch.setattr(bench, "_run_qqcode", fake_run_qqcode)
+        monkeypatch.setattr(bench, "_run_acceptance", fake_acceptance)
+
+        record = bench._run_one(
+            task={
+                "id": "isolated-task",
+                "category": "simple",
+                "repository_url": "unused",
+                "base_commit": "unused",
+                "fixture": {},
+            },
+            fixture=bench.FixtureMaterial(
+                test_patch="hidden", source_patch="", agent_statement="fix answer"
+            ),
+            mode_label="automatic",
+            order="AB",
+            cycle=1,
+            cache=Cache(),
+            venv_python=Path(sys.executable),
+            run_dir=tmp_path / "run",
+            config=object(),
+            execute=True,
+            command_isolation=isolation,
+            isolation_plan_sha256="c" * 64,
+        )
+
+        assert timeline == ["generation-returned", "hidden-evaluated"]
+        assert record.behavioral_complete is True
+        assert record.isolation_attestation["status"] == "verified"
+        assert record.isolation_attestation["plan_sha256"] == "c" * 64
+        assert record.isolation_attestation["arm_id"] == (
+            "isolated-task:automatic:AB"
+        )
+        assert len(record.isolation_attestation["candidate_sha256"]) == 64
+        assert record.isolation_attestation["evaluated_candidate_sha256"] == (
+            record.isolation_attestation["candidate_sha256"]
+        )
+        assert record.isolation_attestation["standalone_git"] is True
+        assert record.isolation_attestation[
+            "generation_closed_before_evaluation"
+        ] is True
 
 
 class TestCandidateObserverTiming:

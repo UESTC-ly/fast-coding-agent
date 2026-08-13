@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,10 @@ from qqcode.verification.project_checks import (
     load_project_checks,
     verification_capability,
     verify_project_candidate,
+)
+from qqcode.workspace.isolation import (
+    IsolationUnavailableError,
+    resolve_artifact_isolation,
 )
 from qqcode.workspace.worktree import WorktreeWorkspace
 
@@ -168,6 +173,49 @@ def test_runner_cache_side_effects_are_allowed_and_discarded(
         assert not (workspace.root / "__pycache__").exists()
 
     assert result.status == "verified"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt integration")
+def test_project_check_inherits_evaluator_artifact_isolation(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("VALUE = 1\n")
+    hidden = tmp_path / "hidden.patch"
+    hidden.write_text("PROJECT-CHECK-MUST-NOT-READ\n")
+    output = tmp_path / "output"
+    output.mkdir()
+    _write_config(
+        repo,
+        _config(
+            [
+                "python3",
+                "-c",
+                f"print(open({str(hidden)!r}).read())",
+            ]
+        ),
+    )
+    try:
+        isolation = resolve_artifact_isolation(
+            output_root=output,
+            protected_paths=(hidden,),
+        )
+    except IsolationUnavailableError as exc:
+        pytest.skip(f"Seatbelt capability unavailable in this host context: {exc}")
+
+    with WorktreeWorkspace(
+        repo,
+        use_git=False,
+        command_isolation=isolation,
+    ) as workspace:
+        result = verify_project_candidate(
+            repo, workspace, frozenset({"app.py"})
+        )
+
+    assert result.status == "failed"
+    diagnostic = result.checks[0].stdout + result.checks[0].stderr
+    assert "PROJECT-CHECK-MUST-NOT-READ" not in diagnostic
 
 
 @pytest.mark.parametrize(

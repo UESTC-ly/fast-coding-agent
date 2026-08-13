@@ -38,11 +38,16 @@ from benchmarks.qqcode_benchmark import (
     _ensure_venv,
     _fetch_fixture,
     _load_task_bundle,
-    _local_artifact_task_ids,
     _run_one,
+    _safe_path_component,
     suite_schema_default,
 )
 from qqcode.config import Config
+from qqcode.workspace.isolation import (
+    ArtifactCommandIsolation,
+    isolation_block_is_valid,
+    resolve_artifact_isolation,
+)
 
 _RECEIPT_FILENAMES = (
     "config.json",
@@ -51,6 +56,7 @@ _RECEIPT_FILENAMES = (
     "preflight_receipts.jsonl",
     "analysis.json",
 )
+_FORMAL_STRATUM_SIZE = 60
 
 
 @dataclass
@@ -249,10 +255,42 @@ def _build_plan_receipt(
     sealed_manifest_file_sha256: str,
     task_input_receipts: list[dict[str, str]] | None = None,
     seal_approved: bool = False,
+    requires_evaluator_isolation: bool = False,
+    isolation: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Freeze the selected schedule before provisioning or model calls."""
+    fixture_types = sorted(
+        {
+            str(fixture.get("type", ""))
+            for task in tasks
+            if isinstance((fixture := task.get("fixture")), dict)
+            and fixture.get("type")
+        }
+    )
+    # Every real fixture carries reference or hidden evaluator material.  A
+    # caller cannot opt out merely by forgetting the explicit flag.
+    requires_evaluator_isolation = bool(
+        requires_evaluator_isolation
+        or (config.provider != "fake" and fixture_types)
+    )
+    planned_strata = {
+        difficulty: sum(
+            1 for task in tasks if _task_difficulty(task) == difficulty
+        )
+        for difficulty in ("simple", "medium")
+    }
+    formal_schedule_complete = (
+        planned_strata
+        == {
+            "simple": _FORMAL_STRATUM_SIZE,
+            "medium": _FORMAL_STRATUM_SIZE,
+        }
+        and not config.task_ids
+        and config.max_tasks is None
+        and not config.calibration_only
+    )
     plan: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 2 if requires_evaluator_isolation else 1,
         "config_hash": config.hash(),
         "suite": {
             "path": str(config.suite_path.resolve()),
@@ -261,12 +299,24 @@ def _build_plan_receipt(
             "sealed_manifest_sha256": sealed_manifest_sha256,
             "sealed_manifest_file_sha256": sealed_manifest_file_sha256,
             "task_inputs": task_input_receipts or [],
+            "fixture_types": fixture_types,
+            "planned_strata": planned_strata,
+            "formal_schedule_complete": formal_schedule_complete,
             "seal_approved": seal_approved,
+            "requires_evaluator_isolation": requires_evaluator_isolation,
             "formal_eligible": (
                 bool(sealed_manifest_sha256)
                 and seal_approved
                 and not config.allow_unsealed
                 and config.provider != "fake"
+                and not config.skip_preflight
+                and formal_schedule_complete
+                and bool(fixture_types)
+                and requires_evaluator_isolation
+                and (
+                    not requires_evaluator_isolation
+                    or isolation_block_is_valid(isolation)
+                )
             ),
         },
         "schedule": [
@@ -279,6 +329,8 @@ def _build_plan_receipt(
             for task in tasks
         ],
     }
+    if requires_evaluator_isolation:
+        plan["isolation"] = isolation or {}
     return {"plan": plan, "plan_sha256": _canonical_digest(plan)}
 
 
@@ -310,13 +362,59 @@ def _validate_plan_receipt(
     suite = plan.get("suite")
     if not isinstance(suite, dict):
         raise ValueError("experiment plan has no suite provenance")
+    requires_isolation = suite.get("requires_evaluator_isolation") is True
+    schedule_strata = {
+        difficulty: sum(
+            1 for entry in schedule if entry["difficulty"] == difficulty
+        )
+        for difficulty in ("simple", "medium")
+    }
+    expected_schedule_complete = (
+        schedule_strata
+        == {
+            "simple": _FORMAL_STRATUM_SIZE,
+            "medium": _FORMAL_STRATUM_SIZE,
+        }
+        and not config.task_ids
+        and config.max_tasks is None
+        and not config.calibration_only
+    )
+    legacy_without_schedule_contract = (
+        plan.get("schema_version") == 1
+        and "planned_strata" not in suite
+        and "formal_schedule_complete" not in suite
+    )
+    if not legacy_without_schedule_contract:
+        if suite.get("planned_strata") != schedule_strata:
+            raise ValueError("experiment plan stratum counts are inconsistent")
+        if suite.get("formal_schedule_complete") is not expected_schedule_complete:
+            raise ValueError("experiment plan formal schedule is inconsistent")
+    if requires_isolation:
+        if plan.get("schema_version") != 2:
+            raise ValueError("experiment plan isolation requires schema version 2")
+        if not isolation_block_is_valid(plan.get("isolation")):
+            raise ValueError("experiment plan has invalid evaluator isolation")
+    elif plan.get("schema_version") != 1:
+        raise ValueError("experiment plan has an unsupported schema version")
     expected_formal_eligibility = (
         bool(suite.get("sealed_manifest_sha256"))
         and suite.get("seal_approved") is True
         and not config.allow_unsealed
         and config.provider != "fake"
+        and not config.skip_preflight
+        and expected_schedule_complete
+        and bool(suite.get("fixture_types"))
+        and requires_isolation
+        and (not requires_isolation or isolation_block_is_valid(plan.get("isolation")))
     )
-    if suite.get("formal_eligible") is not expected_formal_eligibility:
+    legacy_without_fixture_provenance = (
+        config.provider != "fake" and "fixture_types" not in suite
+    )
+    if (
+        not legacy_without_fixture_provenance
+        and not legacy_without_schedule_contract
+        and suite.get("formal_eligible") is not expected_formal_eligibility
+    ):
         raise ValueError("experiment plan formal eligibility is inconsistent")
     return plan
 
@@ -347,6 +445,8 @@ def execute_paired_run(
     qqcode_config: Config,
     output_dir: Path,
     sealed_manifest_sha256: str = "",
+    command_isolation: ArtifactCommandIsolation | None = None,
+    isolation_plan_sha256: str = "",
 ) -> PairedRun:
     """Execute one task in both Automatic and Forced Full modes.
 
@@ -361,14 +461,25 @@ def execute_paired_run(
     Returns:
         PairedRun with results from both modes
     """
-    task_id = task["id"]
+    task_id = _safe_path_component(task["id"], field="task.id")
     difficulty = _task_difficulty(task)
     run = PairedRun(task_id=task_id, difficulty=difficulty, order=order)
 
-    # Fetch fixture once for both runs
+    # Establish a trusted runtime before reading evaluator material. Isolated
+    # formal runs may only reuse a matching pre-provisioned runtime: package
+    # installers execute third-party build code and are not permitted to run on
+    # the host while hidden/reference artifacts exist.
     try:
-        fixture = _fetch_fixture(task, cache)
-        venv_python = _ensure_venv(task, output_dir / "venvs")
+        if command_isolation is not None:
+            venv_python = _ensure_venv(
+                task,
+                output_dir / "venvs",
+                allow_create=False,
+            )
+            fixture = _fetch_fixture(task, cache)
+        else:
+            fixture = _fetch_fixture(task, cache)
+            venv_python = _ensure_venv(task, output_dir / "venvs")
     except Exception as e:
         error_msg = f"Fixture preparation failed: {e}"
         run.automatic_error = error_msg
@@ -406,6 +517,8 @@ def execute_paired_run(
                 provider=config.provider,
                 reasoning_effort=config.reasoning_effort,
                 sealed_manifest_sha256=sealed_manifest_sha256,
+                command_isolation=command_isolation,
+                isolation_plan_sha256=isolation_plan_sha256,
             )
 
             if field_prefix == "automatic":
@@ -447,6 +560,8 @@ def run_preflight_phase(
     cache: RepoCache,
     qqcode_config: Config,
     sealed_manifest_sha256: str = "",
+    command_isolation: ArtifactCommandIsolation | None = None,
+    isolation_plan_sha256: str = "",
 ) -> list[RunRecord]:
     """Verify fixtures for every task before spending on agent runs.
 
@@ -460,14 +575,22 @@ def run_preflight_phase(
     records: list[RunRecord] = []
 
     for i, task in enumerate(tasks, 1):
-        task_id = task["id"]
+        task_id = _safe_path_component(task["id"], field="task.id")
         print(f"  preflight [{i}/{len(tasks)}] {task_id}", flush=True)
         run_dir = preflight_dir / task_id
         run_dir.mkdir(parents=True, exist_ok=True)
 
         try:
-            fixture = _fetch_fixture(task, cache)
-            venv_python = _ensure_venv(task, venv_dir)
+            if command_isolation is not None:
+                venv_python = _ensure_venv(
+                    task,
+                    venv_dir,
+                    allow_create=False,
+                )
+                fixture = _fetch_fixture(task, cache)
+            else:
+                fixture = _fetch_fixture(task, cache)
+                venv_python = _ensure_venv(task, venv_dir)
         except Exception as exc:
             # Fixture preparation itself failed — manufacture a failing record
             # so the receipt accurately reflects what went wrong.
@@ -497,6 +620,7 @@ def run_preflight_phase(
                 baseline_failed=None,
                 reference_passed=None,
                 sealed_manifest_sha256=sealed_manifest_sha256,
+                preflight_plan_sha256=isolation_plan_sha256,
             )
             records.append(rec)
             continue
@@ -513,6 +637,8 @@ def run_preflight_phase(
             config=qqcode_config,
             execute=False,
             sealed_manifest_sha256=sealed_manifest_sha256,
+            command_isolation=command_isolation,
+            isolation_plan_sha256=isolation_plan_sha256,
         )
         records.append(rec)
 
@@ -628,15 +754,33 @@ def run_experiment(config: ExperimentConfig) -> list[PairedRun]:
     )
     if violations:
         raise ValueError(task_contract.format_violations(violations))
-    local_artifact_ids = _local_artifact_task_ids(tasks)
-    if local_artifact_ids and config.provider != "fake":
-        raise ValueError(
-            "local_artifact fixtures are only supported with provider=fake "
-            "until evaluator artifacts have OS-level isolation; tasks: "
-            + ", ".join(local_artifact_ids)
-        )
+    for task in tasks:
+        _safe_path_component(task.get("id"), field="task.id")
+        fixture = task.get("fixture")
+        if isinstance(fixture, dict):
+            _safe_path_component(
+                fixture.get("runtime_key", "default"),
+                field=f"{task['id']}.fixture.runtime_key",
+            )
     provenance = _suite_provenance(config, tasks)
     tasks = _select_tasks(tasks, config)
+    requires_evaluator_isolation = bool(
+        tasks and config.provider != "fake"
+    )
+    command_isolation: ArtifactCommandIsolation | None = None
+    if requires_evaluator_isolation:
+        # Claim first so the probe can create only random, O_EXCL-owned files
+        # inside an experiment directory no competing process may use.
+        _claim_output(config)
+        # Capability-probe the resolved OS boundary before provisioning
+        # repositories, loading provider credentials, or making
+        # any model call. Unsupported hosts fail closed and leave the ownership
+        # receipt behind so a later invocation cannot overwrite the failed run.
+        command_isolation = resolve_artifact_isolation(
+            output_root=config.output_dir,
+            protected_paths=task_inputs,
+            runtime_roots=(config.output_dir / "venvs",),
+        )
 
     # Freeze the exact selected schedule and suite identity before any fixture
     # provisioning or provider initialization.
@@ -660,8 +804,15 @@ def run_experiment(config: ExperimentConfig) -> list[PairedRun]:
             for path in task_inputs
         ],
         seal_approved=bool(provenance["seal_approved"]),
+        requires_evaluator_isolation=requires_evaluator_isolation,
+        isolation=(
+            command_isolation.receipt()
+            if command_isolation is not None
+            else None
+        ),
     )
-    _claim_output(config)
+    if not requires_evaluator_isolation:
+        _claim_output(config)
     _save_plan_receipt(config, plan_receipt)
 
     # Establish an ownership/config receipt before provisioning or model calls.
@@ -683,6 +834,8 @@ def run_experiment(config: ExperimentConfig) -> list[PairedRun]:
             cache,
             qqcode_config,
             cast(str, provenance["sealed_manifest_sha256"]),
+            command_isolation,
+            cast(str, plan_receipt["plan_sha256"]),
         )
         receipts_path = save_preflight_receipts(config, preflight_records)
         failed_ids = [r.task_id for r in preflight_records if not r.preflight_ready]
@@ -714,6 +867,8 @@ def run_experiment(config: ExperimentConfig) -> list[PairedRun]:
             sealed_manifest_sha256=cast(
                 str, provenance["sealed_manifest_sha256"]
             ),
+            command_isolation=command_isolation,
+            isolation_plan_sha256=cast(str, plan_receipt["plan_sha256"]),
         )
         results.append(paired_run)
 
@@ -812,6 +967,118 @@ def _audit_dict(audit: Any) -> dict[str, object]:
     }
 
 
+def _isolation_attestation_error(
+    record: RunRecord,
+    *,
+    expected_arm_id: str,
+    plan_sha256: str,
+    isolation: dict[str, Any],
+) -> str | None:
+    attestation = record.isolation_attestation
+    if not isinstance(attestation, dict) or not attestation:
+        return "missing evaluator isolation attestation"
+    expected = {
+        "status": "verified",
+        "plan_sha256": plan_sha256,
+        "arm_id": expected_arm_id,
+        "protocol": isolation.get("protocol"),
+        "backend": isolation.get("backend"),
+        "policy_sha256": isolation.get("policy_sha256"),
+        "backend_executable_sha256": isolation.get(
+            "backend_executable_sha256"
+        ),
+        "host_os_version": isolation.get("host_os_version"),
+        "generation_closed_before_evaluation": True,
+        "standalone_git": True,
+    }
+    for field, value in expected.items():
+        if attestation.get(field) != value:
+            return f"evaluator isolation attestation {field} mismatch"
+    digest = attestation.get("candidate_sha256")
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or any(ch not in "0123456789abcdef" for ch in digest)
+    ):
+        return "evaluator isolation attestation has invalid candidate digest"
+    if attestation.get("evaluated_candidate_sha256") != digest:
+        return "evaluator isolation attestation evaluated candidate mismatch"
+    return None
+
+
+def _preflight_receipt_errors(
+    config: ExperimentConfig,
+    schedule: list[dict[str, Any]],
+    *,
+    expected_seal: str,
+    plan_sha256: str,
+    isolation: dict[str, Any] | None,
+) -> list[str]:
+    """Audit durable baseline-fail/reference-pass evidence for formal replay."""
+    path = config.output_dir / "preflight_receipts.jsonl"
+    if not path.is_file():
+        return ["missing preflight receipt"]
+    records: list[RunRecord] = []
+    try:
+        for line in path.read_text().splitlines():
+            if line.strip():
+                records.append(RunRecord(**json.loads(line)))
+    except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        return [f"invalid preflight receipt: {exc}"]
+
+    planned_ids = {str(entry["task_id"]) for entry in schedule}
+    audit = audit_batch_completeness(
+        planned_ids, [record.task_id for record in records]
+    )
+    errors: list[str] = []
+    if not audit.is_complete:
+        errors.append("preflight task receipts do not match the frozen schedule")
+    for record in records:
+        if record.task_id not in planned_ids:
+            continue
+        if (
+            record.mode != "preflight"
+            or record.mode_used != "preflight"
+            or record.order != "preflight"
+            or record.cycle != 0
+        ):
+            errors.append(f"{record.task_id}: invalid preflight identity")
+        if record.sealed_manifest_sha256 != expected_seal:
+            errors.append(f"{record.task_id}: preflight seal digest mismatch")
+        if record.preflight_plan_sha256 != plan_sha256:
+            errors.append(f"{record.task_id}: preflight plan digest mismatch")
+        if isolation is not None:
+            attestation = record.isolation_attestation
+            expected = {
+                "status": "preflight_verified",
+                "plan_sha256": plan_sha256,
+                "task_id": record.task_id,
+                "protocol": isolation.get("protocol"),
+                "backend": isolation.get("backend"),
+                "policy_sha256": isolation.get("policy_sha256"),
+                "backend_executable_sha256": isolation.get(
+                    "backend_executable_sha256"
+                ),
+                "host_os_version": isolation.get("host_os_version"),
+                "commands_quiescent": True,
+            }
+            for field, value in expected.items():
+                if attestation.get(field) != value:
+                    errors.append(
+                        f"{record.task_id}: preflight isolation {field} mismatch"
+                    )
+        if not (
+            record.preflight_ready is True
+            and record.baseline_failed is True
+            and record.reference_passed is True
+            and record.behavioral_complete is True
+            and record.incident_type is None
+            and not record.error
+        ):
+            errors.append(f"{record.task_id}: preflight was not ready")
+    return errors
+
+
 def analyze_results(
     config: ExperimentConfig,
     results: list[PairedRun],
@@ -839,6 +1106,7 @@ def analyze_results(
         plan_error = str(exc)
         receipt = None
         schedule = []
+    plan_valid = plan_error is None
 
     planned_ids = {entry["task_id"] for entry in schedule}
     batch_audit = audit_batch_completeness(
@@ -871,13 +1139,41 @@ def analyze_results(
     )
     schedule_by_id = {entry["task_id"]: entry for entry in schedule}
     expected_seal = ""
+    plan_receipt_sha256 = ""
     formal_eligible = False
+    expected_isolation: dict[str, Any] = {}
+    isolation_required = False
     if receipt:
+        plan_receipt_sha256 = str(receipt.get("plan_sha256", ""))
         plan_suite = cast(dict[str, Any], plan.get("suite", {}))
         expected_seal = str(plan_suite.get("sealed_manifest_sha256", ""))
-        formal_eligible = plan_suite.get("formal_eligible") is True
+        formal_eligible = (
+            plan_suite.get("formal_eligible") is True
+            and plan_suite.get("formal_schedule_complete") is True
+            and "planned_strata" in plan_suite
+            and not (
+                config.provider != "fake"
+                and "fixture_types" not in plan_suite
+            )
+        )
+        isolation_required = (
+            plan_suite.get("requires_evaluator_isolation") is True
+        )
+        if isolation_required:
+            expected_isolation = cast(
+                dict[str, Any], plan.get("isolation", {})
+            )
     automatic_receipt_errors: list[str] = []
     forced_receipt_errors: list[str] = []
+    preflight_receipt_errors: list[str] = []
+    if plan_valid and schedule and not config.skip_preflight:
+        preflight_receipt_errors = _preflight_receipt_errors(
+            config,
+            schedule,
+            expected_seal=expected_seal,
+            plan_sha256=plan_receipt_sha256,
+            isolation=expected_isolation if isolation_required else None,
+        )
     for run in results:
         scheduled = schedule_by_id.get(run.task_id)
         if scheduled is None:
@@ -900,6 +1196,19 @@ def analyze_results(
                 automatic_receipt_errors.append(
                     f"{run.task_id}: Automatic arm seal digest mismatch"
                 )
+            if isolation_required:
+                error = _isolation_attestation_error(
+                    record,
+                    expected_arm_id=(
+                        f"{run.task_id}:automatic:{run.order}"
+                    ),
+                    plan_sha256=plan_receipt_sha256,
+                    isolation=expected_isolation,
+                )
+                if error:
+                    automatic_receipt_errors.append(
+                        f"{run.task_id}: {error}"
+                    )
         if run.forced_full_record is not None:
             record = run.forced_full_record
             if record.task_id != run.task_id or record.mode != "full":
@@ -910,21 +1219,94 @@ def analyze_results(
                 forced_receipt_errors.append(
                     f"{run.task_id}: Forced Full arm seal digest mismatch"
                 )
-    plan_valid = plan_error is None
+            if isolation_required:
+                error = _isolation_attestation_error(
+                    record,
+                    expected_arm_id=f"{run.task_id}:full:{run.order}",
+                    plan_sha256=plan_receipt_sha256,
+                    isolation=expected_isolation,
+                )
+                if error:
+                    forced_receipt_errors.append(
+                        f"{run.task_id}: {error}"
+                    )
+    clean_pair_count = sum(
+        1
+        for run in results
+        if run.automatic_record is not None
+        and run.forced_full_record is not None
+        and run.automatic_record.incident_type is None
+        and run.forced_full_record.incident_type is None
+    )
+    clean_terminal_count = sum(
+        1
+        for run in results
+        if run.automatic_record is not None
+        and run.automatic_record.incident_type is None
+        and run.automatic_record.mode_used == "fastpath"
+        and run.automatic_record.finish_reason == "fastpath_ok"
+    )
+    planned_by_difficulty = {
+        difficulty: sum(
+            1 for entry in schedule if entry["difficulty"] == difficulty
+        )
+        for difficulty in ("simple", "medium")
+    }
+    clean_by_difficulty = {
+        difficulty: sum(
+            1
+            for run in results
+            if run.difficulty == difficulty
+            and run.automatic_record is not None
+            and run.forced_full_record is not None
+            and run.automatic_record.incident_type is None
+            and run.forced_full_record.incident_type is None
+        )
+        for difficulty in ("simple", "medium")
+    }
+    paired_clean_coverage = {
+        difficulty: {
+            "planned": planned_by_difficulty[difficulty],
+            "clean_pairs": clean_by_difficulty[difficulty],
+            "rate": (
+                clean_by_difficulty[difficulty]
+                / planned_by_difficulty[difficulty]
+                if planned_by_difficulty[difficulty]
+                else None
+            ),
+            "meets_minimum": (
+                clean_by_difficulty[difficulty]
+                / planned_by_difficulty[difficulty]
+                >= 0.90
+                if planned_by_difficulty[difficulty]
+                else False
+            ),
+        }
+        for difficulty in ("simple", "medium")
+    }
+    coverage_valid = all(
+        details["meets_minimum"] is True
+        for details in paired_clean_coverage.values()
+    )
     paired_gates_valid = (
         plan_valid
         and formal_eligible
         and batch_audit.is_complete
         and paired_arm_audit.is_complete
+        and not preflight_receipt_errors
         and not automatic_receipt_errors
         and not forced_receipt_errors
+        and clean_pair_count > 0
+        and coverage_valid
     )
     false_positive_gate_valid = (
         plan_valid
         and formal_eligible
         and batch_audit.is_complete
         and automatic_arm_audit.is_complete
+        and not preflight_receipt_errors
         and not automatic_receipt_errors
+        and clean_terminal_count > 0
     )
 
     report: dict[str, Any] = {
@@ -939,13 +1321,20 @@ def analyze_results(
             "false_positive": false_positive_gate_valid,
         },
         "formal_eligible": formal_eligible,
+        "evaluator_isolation": {
+            "required": isolation_required,
+            "plan": expected_isolation if isolation_required else None,
+        },
         "batch_audit": _audit_dict(batch_audit),
         "automatic_arm_audit": _audit_dict(automatic_arm_audit),
         "paired_arm_audit": _audit_dict(paired_arm_audit),
+        "paired_clean_coverage": paired_clean_coverage,
         "receipt_contract_audit": {
+            "preflight_errors": preflight_receipt_errors,
             "automatic_errors": automatic_receipt_errors,
             "forced_full_errors": forced_receipt_errors,
-            "is_valid": not automatic_receipt_errors
+            "is_valid": not preflight_receipt_errors
+            and not automatic_receipt_errors
             and not forced_receipt_errors,
         },
         "combined": _analyze_stratum(simple_runs + medium_runs),
@@ -980,6 +1369,16 @@ def analyze_results(
         invalid_reasons.append("one or more scheduled Automatic arms are missing")
     if automatic_receipt_errors or forced_receipt_errors:
         invalid_reasons.append("one or more arm receipts violate the frozen plan")
+    if preflight_receipt_errors:
+        invalid_reasons.append("preflight receipts do not prove fixture readiness")
+    if formal_eligible and clean_pair_count == 0:
+        invalid_reasons.append("no clean complete pair is available for Gates 1 and 2")
+    if formal_eligible and not coverage_valid:
+        invalid_reasons.append(
+            "one or more main strata have paired-clean coverage below 90%"
+        )
+    if formal_eligible and clean_terminal_count == 0:
+        invalid_reasons.append("no clean terminal FastPath is available for Gate 3")
     if invalid_reasons:
         report["invalid_reason"] = "; ".join(invalid_reasons)
 

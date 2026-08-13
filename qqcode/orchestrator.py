@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from qqcode.acceptance import AcceptanceHarness, all_passed, filter_acceptance_paths, first_failure
 from qqcode.agents.full_agent import FullAgentInput, execute_full_agent
@@ -27,6 +27,7 @@ from qqcode.routing.fastpath import FastPathInput, build_escalation_context
 from qqcode.skills.index import SkillIndex
 from qqcode.tools.builtins import default_registry
 from qqcode.verification.project_checks import VerificationResult, verify_project_candidate
+from qqcode.workspace.isolation import ArtifactCommandIsolation
 from qqcode.workspace.worktree import Seed, WorktreeWorkspace
 
 Mode = Literal["auto", "fast", "full"]
@@ -61,6 +62,28 @@ class RunResult:
     rejected: bool = False
     verification_status: str = "not_run"
     escalated_from_fastpath: bool = False
+    command_isolation_verified: bool = False
+    standalone_git_verified: bool = False
+
+
+class _IsolationEvidence(TypedDict):
+    command_isolation_verified: bool
+    standalone_git_verified: bool
+
+
+def _workspace_isolation_evidence(
+    workspace: WorktreeWorkspace,
+    command_isolation: ArtifactCommandIsolation | None,
+) -> _IsolationEvidence:
+    """Bind a result to the boundary the workspace actually established."""
+    return {
+        "command_isolation_verified": bool(
+            command_isolation is not None and command_isolation.verified
+        ),
+        "standalone_git_verified": bool(
+            command_isolation is not None and workspace.standalone_git
+        ),
+    }
 
 
 def run_task(
@@ -82,6 +105,7 @@ def run_task(
     on_event: EventCallback | None = None,
     on_candidate: CandidateCallback | None = None,
     on_checkpoint: CheckpointCallback | None = None,
+    command_isolation: ArtifactCommandIsolation | None = None,
 ) -> RunResult:
     """Run a task against a repository.
 
@@ -121,6 +145,7 @@ def run_task(
             recorder preserve candidate patches that `on_candidate` never sees,
             such as an escalated FastPath attempt. Observer time is excluded
             from persisted trace duration.
+        command_isolation: Verified OS policy for every model-triggered command.
     """
     t0 = time.monotonic()
     observer_elapsed = 0.0
@@ -199,6 +224,7 @@ def run_task(
             escalation_context="", confirm=confirm, seed=seed,
             history=history, on_event=on_event, on_candidate=candidate_observer,
             on_checkpoint=checkpoint_observer,
+            command_isolation=command_isolation,
         )
         _finalise_trace(record, result, ledger, agent_elapsed(), trace_store)
         return result
@@ -215,6 +241,7 @@ def run_task(
             on_event=on_event,
             on_candidate=candidate_observer,
             on_checkpoint=checkpoint_observer,
+            command_isolation=command_isolation,
         )
         if fp_result is not None:
             _finalise_trace(record, fp_result, ledger, agent_elapsed(), trace_store)
@@ -264,6 +291,7 @@ def run_task(
             on_event=on_event,
             on_candidate=candidate_observer,
             on_checkpoint=checkpoint_observer,
+            command_isolation=command_isolation,
         )
         if fp_result is not None:
             _finalise_trace(record, fp_result, ledger, agent_elapsed(), trace_store)
@@ -293,6 +321,7 @@ def run_task(
         escalation_context=esc, confirm=confirm, seed=seed,
         history=history, on_event=on_event, on_candidate=candidate_observer,
         on_checkpoint=checkpoint_observer,
+        command_isolation=command_isolation,
     )
     if esc:
         result = replace(result, escalated_from_fastpath=True)
@@ -354,6 +383,7 @@ def _try_fastpath(
     on_event: EventCallback | None = None,
     on_candidate: CandidateCallback | None = None,
     on_checkpoint: CheckpointCallback | None = None,
+    command_isolation: ArtifactCommandIsolation | None = None,
 ) -> tuple[RunResult | None, str]:
     """Attempt FastPath in a fresh shadow workspace.
 
@@ -363,7 +393,13 @@ def _try_fastpath(
     if record is not None:
         record.fastpath_attempted = True
 
-    with WorktreeWorkspace(repo, use_git=True, seed=seed) as workspace:
+    with WorktreeWorkspace(
+        repo,
+        use_git=True,
+        seed=seed,
+        command_isolation=command_isolation,
+        standalone_git=command_isolation is not None,
+    ) as workspace:
         baseline = workspace.snapshot()
         inp = FastPathInput(
             task=task,
@@ -475,6 +511,7 @@ def _try_fastpath(
                 changed_files=fp.changed_files, reasoning=fp.reasoning,
                 ledger=ledger, dry_run=dry_run, rejected=True,
                 verification_status=fp.verification_status,
+                **_workspace_isolation_evidence(workspace, command_isolation),
             ), ""
 
         if not dry_run:
@@ -484,6 +521,7 @@ def _try_fastpath(
             changed_files=fp.changed_files, reasoning=fp.reasoning,
             ledger=ledger, dry_run=dry_run,
             verification_status=fp.verification_status,
+            **_workspace_isolation_evidence(workspace, command_isolation),
         ), ""
 
 
@@ -553,8 +591,15 @@ def _run_fullagent(
     on_event: EventCallback | None = None,
     on_candidate: CandidateCallback | None = None,
     on_checkpoint: CheckpointCallback | None = None,
+    command_isolation: ArtifactCommandIsolation | None = None,
 ) -> RunResult:
-    with WorktreeWorkspace(repo, use_git=True, seed=seed) as workspace:
+    with WorktreeWorkspace(
+        repo,
+        use_git=True,
+        seed=seed,
+        command_isolation=command_isolation,
+        standalone_git=command_isolation is not None,
+    ) as workspace:
         baseline = workspace.snapshot()
 
         # Checkpoint at turn boundaries by observing the event the loop already
@@ -610,6 +655,7 @@ def _run_fullagent(
                 success=False, mode_used="fullagent", finish_reason=fa.finish_reason,
                 changed_files=fa.changed_files, reasoning=fa.reasoning,
                 ledger=ledger, error=fa.error, turns_used=fa.turns_used,
+                **_workspace_isolation_evidence(workspace, command_isolation),
             )
 
         changed = filter_acceptance_paths(fa.changed_files)
@@ -623,6 +669,7 @@ def _run_fullagent(
                     changed_files=changed, reasoning=fa.reasoning, ledger=ledger,
                     error=str(fail.diagnostic()) if fail else "acceptance failed",
                     turns_used=fa.turns_used,
+                    **_workspace_isolation_evidence(workspace, command_isolation),
                 )
 
         # A direct answer with no repository changes has nothing to review or
@@ -637,6 +684,7 @@ def _run_fullagent(
                 ledger=ledger,
                 dry_run=dry_run,
                 turns_used=fa.turns_used,
+                **_workspace_isolation_evidence(workspace, command_isolation),
             )
 
         if not _accepted_by_user(
@@ -652,6 +700,7 @@ def _run_fullagent(
                 success=False, mode_used="fullagent", finish_reason="rejected",
                 changed_files=changed, reasoning=fa.reasoning, ledger=ledger,
                 dry_run=dry_run, turns_used=fa.turns_used, rejected=True,
+                **_workspace_isolation_evidence(workspace, command_isolation),
             )
 
         if not dry_run:
@@ -661,4 +710,5 @@ def _run_fullagent(
             success=True, mode_used="fullagent", finish_reason=fa.finish_reason,
             changed_files=changed, reasoning=fa.reasoning,
             ledger=ledger, dry_run=dry_run, turns_used=fa.turns_used,
+            **_workspace_isolation_evidence(workspace, command_isolation),
         )

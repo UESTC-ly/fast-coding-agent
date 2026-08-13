@@ -54,6 +54,26 @@ class _Event:
 
 
 class TestCandidateDiff:
+    def test_rejects_repository_git_config_that_could_execute_a_filter(
+        self, tmp_path: Path
+    ) -> None:
+        root = _repo(tmp_path)
+        sentinel = tmp_path / "filter-escaped.txt"
+        _git(
+            "config",
+            "filter.evil.clean",
+            f"/bin/sh -c 'echo escaped > {sentinel}'",
+            cwd=root,
+        )
+        (root / ".gitattributes").write_text("*.py filter=evil\n")
+        (root / "mod.py").write_text("def f():\n    return 2\n")
+
+        diff = capture_candidate_diff(root)
+
+        assert not sentinel.exists()
+        assert diff.text == ""
+        assert "unsafe git metadata" in diff.error
+
     def test_captures_modified_file(self, tmp_path: Path) -> None:
         root = _repo(tmp_path)
         (root / "mod.py").write_text("def f():\n    return 2\n")

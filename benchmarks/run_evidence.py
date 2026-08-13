@@ -19,10 +19,12 @@ the run reports.
 
 from __future__ import annotations
 
+import configparser
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -42,6 +44,23 @@ CANDIDATE_INDEX_FILE: Final = "index.json"
 _GIT_TIMEOUT: Final = 60
 
 _DIFF_HEADER_RE: Final = re.compile(r"^diff --git ", re.MULTILINE)
+_UNSAFE_GIT_SECTIONS: Final = (
+    "alias",
+    "credential",
+    "diff",
+    "filter",
+    "include",
+    "url",
+)
+_UNSAFE_CORE_KEYS: Final = {
+    "askpass",
+    "attributesfile",
+    "editor",
+    "fsmonitor",
+    "hookspath",
+    "pager",
+    "sshcommand",
+}
 
 
 def _utc_now() -> str:
@@ -77,6 +96,69 @@ class CandidateDiff:
         return hashlib.sha256(self.text.encode("utf-8")).hexdigest()
 
 
+def _safe_git_object_directory(root: Path) -> tuple[Path | None, str]:
+    """Resolve a Git object directory or explain why invocation is unsafe.
+
+    Candidate Git metadata is runner state.  A model-controlled filter, diff
+    driver, include, alias, credential helper, or hook path can turn a benign
+    `git add`/`git diff` into host code execution.  Parse the local config
+    without invoking Git and fail closed before evidence collection.
+    """
+    marker = root / ".git"
+    if marker.is_symlink():
+        return None, ".git is a symbolic link"
+    if marker.is_dir():
+        metadata = marker
+        common = marker
+    elif marker.is_file():
+        try:
+            line = marker.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            return None, f"cannot read linked-worktree metadata: {exc}"
+        if not line.startswith("gitdir: "):
+            return None, ".git file is not a Git worktree pointer"
+        raw_metadata = Path(line.removeprefix("gitdir: "))
+        metadata = (
+            raw_metadata
+            if raw_metadata.is_absolute()
+            else root / raw_metadata
+        ).resolve()
+        if not metadata.is_dir():
+            return None, "linked-worktree Git directory is missing"
+        commondir = metadata / "commondir"
+        if not commondir.is_file() or commondir.is_symlink():
+            return None, "linked-worktree common directory is missing"
+        common = (metadata / commondir.read_text().strip()).resolve()
+        if not common.is_dir():
+            return None, "linked-worktree common directory is invalid"
+    else:
+        return None, ".git metadata is missing"
+    for prohibited in (
+        metadata / "config.worktree",
+        common / "objects" / "info" / "alternates",
+    ):
+        if prohibited.exists() or prohibited.is_symlink():
+            return None, f"prohibited Git metadata: {prohibited.name}"
+    config_path = common / "config"
+    try:
+        parser = configparser.RawConfigParser(interpolation=None, strict=True)
+        with config_path.open(encoding="utf-8") as handle:
+            parser.read_file(handle)
+    except (OSError, configparser.Error) as exc:
+        return None, f"cannot parse local Git config: {exc}"
+    for section in parser.sections():
+        base = section.split(maxsplit=1)[0].lower()
+        if base.startswith(_UNSAFE_GIT_SECTIONS):
+            return None, f"unsafe Git config section: {section}"
+        if base == "core":
+            unsafe = _UNSAFE_CORE_KEYS.intersection(
+                key.lower() for key, _ in parser.items(section, raw=True)
+            )
+            if unsafe:
+                return None, f"unsafe core Git config: {sorted(unsafe)[0]}"
+    return common / "objects", ""
+
+
 def capture_candidate_diff(root: Path, *, max_bytes: int = 4_000_000) -> CandidateDiff:
     """Diff a candidate workspace, including files the agent newly created.
 
@@ -95,9 +177,43 @@ def capture_candidate_diff(root: Path, *, max_bytes: int = 4_000_000) -> Candida
 
     scratch = Path(tempfile.mkdtemp(prefix="qqcode_diff_index_"))
     try:
-        env = {**os.environ, "GIT_INDEX_FILE": str(scratch / "index")}
+        git_objects, unsafe = _safe_git_object_directory(root)
+        if unsafe:
+            return CandidateDiff(
+                text="", changed_files=0, error=f"unsafe git metadata: {unsafe}"
+            )
+        assert git_objects is not None
+        object_dir = scratch / "objects"
+        object_dir.mkdir()
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "LANG": "C",
+            "LC_ALL": "C",
+            "HOME": str(scratch),
+                "GIT_INDEX_FILE": str(scratch / "index"),
+                "GIT_OBJECT_DIRECTORY": str(object_dir),
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(git_objects),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_PAGER": "",
+        }
         staged = subprocess.run(
-            ["git", "-C", str(root), "add", "-A"],
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "credential.helper=",
+                "-C",
+                str(root),
+                "add",
+                "-A",
+            ],
             capture_output=True,
             text=True,
             timeout=_GIT_TIMEOUT,
@@ -114,7 +230,23 @@ def capture_candidate_diff(root: Path, *, max_bytes: int = 4_000_000) -> Candida
                 ),
             )
         diffed = subprocess.run(
-            ["git", "-C", str(root), "diff", "--cached", "HEAD"],
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "credential.helper=",
+                "-C",
+                str(root),
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--binary",
+                "--cached",
+                "HEAD",
+            ],
             capture_output=True,
             text=True,
             timeout=_GIT_TIMEOUT,
@@ -145,9 +277,7 @@ def capture_candidate_diff(root: Path, *, max_bytes: int = 4_000_000) -> Candida
             text="", changed_files=0, error=f"{type(exc).__name__}: {exc}"
         )
     finally:
-        for leftover in scratch.glob("*"):
-            leftover.unlink(missing_ok=True)
-        scratch.rmdir()
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 class EvidenceRecorder:

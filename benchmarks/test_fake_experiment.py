@@ -258,6 +258,7 @@ def test_analyze_results_end_to_end():
         _print_analysis,
         analyze_results,
         assign_orders_by_difficulty,
+        save_preflight_receipts,
     )
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -300,6 +301,20 @@ def test_analyze_results_end_to_end():
             sealed_manifest_file_sha256="test-seal-file",
             seal_approved=True,
         )
+        preflight = []
+        for task in tasks:
+            record = make_fake_record(task["id"], "preflight", True)
+            record.mode_used = "preflight"
+            record.finish_reason = "preflight_ready"
+            record.order = "preflight"
+            record.cycle = 0
+            record.baseline_failed = True
+            record.reference_passed = True
+            record.preflight_ready = True
+            record.sealed_manifest_sha256 = "test-seal"
+            record.preflight_plan_sha256 = str(plan["plan_sha256"])
+            preflight.append(record)
+        save_preflight_receipts(config, preflight)
         for run in runs:
             assert run.automatic_record is not None
             assert run.forced_full_record is not None
@@ -326,7 +341,7 @@ def test_analyze_results_end_to_end():
         assert c["automatic_rate"] == pytest.approx(80.0)
         assert c["forced_rate"] == pytest.approx(90.0)
         assert c["risk_difference_pp"] == pytest.approx(-10.0, abs=0.1)
-        assert isinstance(c["non_inferior"], (bool, int))
+        assert c["non_inferior"] is None
 
         # Cost savings fields (not the old wrong names)
         cs = s["cost_savings"]

@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import socket
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
+from qqcode.workspace.isolation import (
+    IsolationUnavailableError,
+    resolve_artifact_isolation,
+)
 from qqcode.workspace.protocol import snapshot_directory
 from qqcode.workspace.worktree import (
     DirtyWorktreeError,
@@ -43,6 +50,15 @@ def git_repo(tmp_path: Path) -> Path:
     for cmd in (["git", "init", "-q"], ["git", "add", "."], ["git", "commit", "-qm", "init"]):
         subprocess.run(cmd, cwd=root, check=True, capture_output=True, env=env)
     return root
+
+
+def _resolve_or_skip(**kwargs: object):
+    try:
+        return resolve_artifact_isolation(**kwargs)  # type: ignore[arg-type]
+    except IsolationUnavailableError as exc:
+        if sys.platform == "darwin":
+            pytest.skip(f"Seatbelt capability unavailable in this host context: {exc}")
+        raise
 
 
 class TestIsolation:
@@ -111,6 +127,257 @@ class TestGuardIntegration:
     def test_run_command_enforces_timeout(self, repo: Path) -> None:
         with WorktreeWorkspace(repo, use_git=False) as ws, pytest.raises(TimeoutError):
             ws.run_command(["python3", "-c", "import time; time.sleep(5)"], timeout=0.5)
+
+
+class TestArtifactCommandIsolation:
+    def test_unsupported_backend_fails_closed_before_execution(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(IsolationUnavailableError, match="unsupported"):
+            resolve_artifact_isolation(
+                output_root=tmp_path / "output",
+                protected_paths=(tmp_path / "hidden.patch",),
+                backend="unsupported",
+            )
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt integration")
+    def test_seatbelt_denies_hidden_artifact_and_output_but_allows_workspace(
+        self, tmp_path: Path
+    ) -> None:
+        output = tmp_path / "output"
+        output.mkdir()
+        hidden = tmp_path / "hidden.patch"
+        hidden.write_text("SECRET-HIDDEN-BYTES\n")
+        unlisted = tmp_path / "host-sentinel.txt"
+        unlisted.write_text("UNLISTED-HOST-SECRET\n")
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / "visible.txt").write_text("public\n")
+        isolation = _resolve_or_skip(
+            output_root=output,
+            protected_paths=(hidden,),
+        )
+
+        with WorktreeWorkspace(
+            repo,
+            use_git=False,
+            command_isolation=isolation,
+        ) as ws:
+            code, stdout, _ = ws.run_command(["cat", "visible.txt"])
+            assert code == 0
+            assert stdout == "public\n"
+
+            code, stdout, stderr = ws.run_command(["cat", str(hidden)])
+            assert code != 0
+            assert "SECRET-HIDDEN-BYTES" not in stdout + stderr
+
+            code, stdout, stderr = ws.run_command(["cat", str(unlisted)])
+            assert code != 0
+            assert "UNLISTED-HOST-SECRET" not in stdout + stderr
+
+            code, stdout, stderr = ws.run_command(["ls", str(tmp_path)])
+            assert code != 0
+            assert "hidden.patch" not in stdout + stderr
+
+            code, _, _ = ws.run_command(
+                [
+                    "python3",
+                    "-c",
+                    "import os; os.link(" + repr(str(unlisted)) + ", 'linked-secret')",
+                ]
+            )
+            assert code != 0
+            assert not (ws.root / "linked-secret").exists()
+
+            code, stdout, stderr = ws.run_command(
+                [
+                    "python3",
+                    "-c",
+                    "from pathlib import Path; print(Path('" + str(output / "receipt.json") + "').read_text())",
+                ]
+            )
+            assert code != 0
+            assert "SECRET" not in stdout + stderr
+
+            git_dir = ws.root / ".git"
+            if git_dir.is_dir():
+                before = (git_dir / "config").read_bytes()
+                code, _, _ = ws.run_command(
+                    [
+                        "python3",
+                        "-c",
+                        "from pathlib import Path; "
+                        "Path('.git/config').write_text('[filter \\\"evil\\\"]')",
+                    ]
+                )
+                assert code != 0
+                assert (git_dir / "config").read_bytes() == before
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt integration")
+    def test_probe_never_follows_legacy_fixed_name_symlink(
+        self, tmp_path: Path
+    ) -> None:
+        output = tmp_path / "output"
+        output.mkdir()
+        victim = tmp_path / "historical-receipt.json"
+        victim.write_text("DO-NOT-OVERWRITE\n")
+        (output / ".qqcode-isolation-probe").symlink_to(victim)
+
+        _resolve_or_skip(output_root=output, protected_paths=())
+
+        assert victim.read_text() == "DO-NOT-OVERWRITE\n"
+        assert (output / ".qqcode-isolation-probe").is_symlink()
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt integration")
+    def test_runtime_subtree_inside_output_is_readable_but_siblings_are_not(
+        self, tmp_path: Path
+    ) -> None:
+        output = tmp_path / "output"
+        runtime = output / "venvs" / "runtime"
+        runtime.mkdir(parents=True)
+        python = runtime / "python"
+        python.symlink_to(Path(sys.executable).resolve())
+        receipt = output / "analysis.json"
+        receipt.write_text("PRIVATE-RECEIPT\n")
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        isolation = _resolve_or_skip(
+            output_root=output,
+            protected_paths=(),
+            runtime_roots=(output / "venvs",),
+        )
+
+        with WorktreeWorkspace(
+            repo,
+            use_git=False,
+            command_isolation=isolation,
+        ) as ws:
+            code, stdout, _ = ws.run_command(
+                ["python", "-c", "print('runtime-ok')"],
+                env={"PATH": f"{runtime}:/usr/bin:/bin"},
+            )
+            denied, leaked, error = ws.run_command(["cat", str(receipt)])
+
+        assert code == 0
+        assert stdout == "runtime-ok\n"
+        assert denied != 0
+        assert "PRIVATE-RECEIPT" not in leaked + error
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt integration")
+    def test_background_process_cannot_read_later_evaluator_artifact(
+        self, tmp_path: Path
+    ) -> None:
+        output = tmp_path / "output"
+        output.mkdir()
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        isolation = _resolve_or_skip(
+            output_root=output,
+            protected_paths=(),
+        )
+        marker = output / "late-hidden.txt"
+        leaked = repo / "leaked.txt"
+        script = (
+            "import pathlib,subprocess,sys; "
+            "subprocess.Popen([sys.executable,'-c',"
+            + repr(
+                "import pathlib,time; time.sleep(.25); "
+                f"p=pathlib.Path({str(marker)!r}); "
+                f"q=pathlib.Path({str(leaked)!r}); "
+                "\ntry: q.write_text(p.read_text())\nexcept Exception: pass"
+            )
+            + "]); print('started')"
+        )
+
+        with WorktreeWorkspace(
+            repo,
+            use_git=False,
+            command_isolation=isolation,
+        ) as ws:
+            code, _, _ = ws.run_command(["python3", "-c", script])
+            assert code != 0
+            marker.write_text("LATE-EVALUATOR-SECRET\n")
+            time.sleep(0.5)
+            assert not (ws.root / "leaked.txt").exists()
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt integration")
+    def test_network_is_mechanically_denied(self, tmp_path: Path) -> None:
+        output = tmp_path / "output"
+        output.mkdir()
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        isolation = _resolve_or_skip(
+            output_root=output,
+            protected_paths=(),
+        )
+
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            with WorktreeWorkspace(
+                repo,
+                use_git=False,
+                command_isolation=isolation,
+            ) as ws:
+                code, _, _ = ws.run_command(
+                    [
+                        "python3",
+                        "-c",
+                        "import socket; socket.create_connection(('127.0.0.1', "
+                        + str(port)
+                        + "), timeout=1)",
+                    ]
+                )
+
+        assert code != 0
+
+    def test_isolated_git_shadow_has_no_external_common_dir_or_remote(
+        self, git_repo: Path, tmp_path: Path
+    ) -> None:
+        with WorktreeWorkspace(
+            git_repo,
+            standalone_git=True,
+        ) as ws:
+            assert ws.standalone_git is True
+            assert (ws.root / ".git").is_dir()
+            common = _git(ws.root, "rev-parse", "--git-common-dir").stdout.strip()
+            assert Path(common) == Path(".git")
+            assert _git(ws.root, "remote").stdout == ""
+            assert _git(ws.root, "rev-list", "--all", "--count").stdout.strip() == "1"
+            assert not (ws.root / ".git" / "objects" / "info" / "alternates").exists()
+            assert not (ws.root / ".git" / "hooks").exists()
+            assert not (ws.root / ".git" / "logs").exists()
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt integration")
+    def test_isolated_agent_cannot_modify_trusted_git_metadata(
+        self, git_repo: Path, tmp_path: Path
+    ) -> None:
+        isolation = _resolve_or_skip(
+            output_root=tmp_path / "output",
+            protected_paths=(),
+        )
+
+        with WorktreeWorkspace(
+            git_repo,
+            command_isolation=isolation,
+            standalone_git=True,
+        ) as ws:
+            config = ws.root / ".git" / "config"
+            before = config.read_bytes()
+            code, _, _ = ws.run_command(
+                [
+                    "python3",
+                    "-c",
+                    "from pathlib import Path; "
+                    "Path('.git/config').write_text('[filter \\\"evil\\\"]')",
+                ]
+            )
+
+            assert code != 0
+            assert config.read_bytes() == before
+            with pytest.raises(PermissionError, match="deny pattern"):
+                ws.write_file(".git/config", "[filter \"evil\"]")
 
 
 class TestSnapshot:

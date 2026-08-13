@@ -184,6 +184,7 @@ def verify_project_candidate(
             Path(workspace.root),
             use_git=False,
             copy_ignore_patterns=(".git",),
+            command_isolation=getattr(workspace, "command_isolation", None),
         )
     except (OSError, PermissionError) as exc:
         return VerificationResult(

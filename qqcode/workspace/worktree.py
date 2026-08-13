@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 from qqcode.safety.guards import CommandGuard, PathGuard, WriteQuota
+from qqcode.workspace.isolation import ArtifactCommandIsolation
 from qqcode.workspace.protocol import WorkspaceSnapshot, snapshot_directory
 
 # How the shadow is seeded from the source repository.
@@ -138,6 +139,8 @@ class WorktreeWorkspace:
         quota: WriteQuota | None = None,
         seed: Seed = "head",
         copy_ignore_patterns: tuple[str, ...] | None = None,
+        command_isolation: ArtifactCommandIsolation | None = None,
+        standalone_git: bool = False,
     ):
         """
         Args:
@@ -152,12 +155,17 @@ class WorktreeWorkspace:
                 default excludes normal dependency and runner artifacts; a
                 disposable verifier can pass only ``(".git",)`` to mirror every
                 candidate path that finalization could otherwise copy.
+            command_isolation: Verified OS policy applied to every command.
+            standalone_git: Replace any linked worktree metadata with a local,
+                single-baseline repository that has no external object store.
         """
         self.source = source.resolve()
         self._seed: Seed = seed
         self._shadow_parent = Path(tempfile.mkdtemp(prefix="qqcode_shadow_"))
         self._root = self._shadow_parent / self.source.name
         self._is_worktree = False
+        self._standalone_git = False
+        self.command_isolation = command_isolation
 
         if use_git and self._try_git_worktree():
             self._is_worktree = True
@@ -173,6 +181,9 @@ class WorktreeWorkspace:
                 ),
             )
 
+        if standalone_git:
+            self._make_git_standalone()
+
         self.path_guard = PathGuard(self._root)
         self.command_guard = CommandGuard()
         self.quota = quota or WriteQuota()
@@ -185,6 +196,11 @@ class WorktreeWorkspace:
     def is_worktree(self) -> bool:
         """True when backed by `git worktree`, False when a plain copy."""
         return self._is_worktree
+
+    @property
+    def standalone_git(self) -> bool:
+        """Whether Git metadata is private and contains one public baseline."""
+        return self._standalone_git
 
     def _try_git_worktree(self) -> bool:
         """Create a detached git worktree at the shadow root.
@@ -266,6 +282,83 @@ class WorktreeWorkspace:
                 elif dst.is_dir():
                     shutil.rmtree(dst, ignore_errors=True)
 
+    def _make_git_standalone(self) -> None:
+        """Give the shadow a private object database containing one baseline.
+
+        A normal linked worktree has a `.git` file pointing back into the
+        benchmark's repository cache.  That pointer crosses the OS sandbox and
+        may expose reference objects.  Reinitialising locally removes the
+        common-dir, alternates, remotes, refs, and reflogs in one bounded step.
+        """
+        metadata = self._root / ".git"
+        if metadata.is_dir():
+            shutil.rmtree(metadata)
+        elif metadata.exists() or metadata.is_symlink():
+            metadata.unlink()
+        env = {
+            "GIT_AUTHOR_NAME": "QQCode baseline",
+            "GIT_AUTHOR_EMAIL": "qqcode@invalid",
+            "GIT_COMMITTER_NAME": "QQCode baseline",
+            "GIT_COMMITTER_EMAIL": "qqcode@invalid",
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        commands = (
+            ["git", "init", "-q", "--template="],
+            ["git", "config", "core.logAllRefUpdates", "false"],
+            ["git", "add", "-A", "-f"],
+            ["git", "commit", "-qm", "public baseline"],
+        )
+        for cmd in commands:
+            result = subprocess.run(
+                cmd,
+                cwd=self._root,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=env,
+                check=False,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"cannot create standalone candidate git repository: "
+                    f"{result.stderr.strip()}"
+                )
+        logs = metadata / "logs"
+        shutil.rmtree(logs, ignore_errors=True)
+        prohibited = (
+            metadata / "commondir",
+            metadata / "objects" / "info" / "alternates",
+            metadata / "worktrees",
+            metadata / "hooks",
+        )
+        if any(path.exists() or path.is_symlink() for path in prohibited):
+            raise RuntimeError("standalone candidate git repository has external metadata")
+        audits = (
+            (["git", "rev-parse", "--git-common-dir"], ".git"),
+            (["git", "remote"], ""),
+            (["git", "rev-list", "--all", "--count"], "1"),
+            (["git", "fsck", "--unreachable", "--no-reflogs"], ""),
+        )
+        for cmd, expected in audits:
+            result = subprocess.run(
+                cmd,
+                cwd=self._root,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=env,
+                check=False,
+            )
+            if result.returncode != 0 or result.stdout.strip() != expected:
+                raise RuntimeError(
+                    "standalone candidate git audit failed: "
+                    f"{' '.join(cmd)}: {result.stderr.strip()}"
+                )
+        self._standalone_git = True
+
     def snapshot(self) -> WorkspaceSnapshot:
         return snapshot_directory(self._root)
 
@@ -298,6 +391,14 @@ class WorktreeWorkspace:
     ) -> tuple[int, str, str]:
         self.command_guard.validate(cmd)
         work_dir = self.path_guard.validate(cwd) if cwd else self._root
+
+        if self.command_isolation is not None:
+            return self.command_isolation.run(
+                cmd,
+                cwd=work_dir,
+                timeout=timeout,
+                env=_sanitized_env(env),
+            )
 
         try:
             result = subprocess.run(
@@ -386,6 +487,13 @@ class WorktreeWorkspace:
                 check=False,
             )
         shutil.rmtree(self._shadow_parent, ignore_errors=True)
+        if self._is_worktree:
+            subprocess.run(
+                ["git", "-C", str(self.source), "worktree", "prune"],
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
 
     def __enter__(self) -> WorktreeWorkspace:
         return self

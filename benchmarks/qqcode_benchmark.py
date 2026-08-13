@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -34,7 +35,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
@@ -55,6 +56,7 @@ from qqcode.config import Config  # noqa: E402
 from qqcode.memory.trace import TraceStore  # noqa: E402
 from qqcode.models.errors import StructuredOutputError  # noqa: E402
 from qqcode.orchestrator import Mode, RunResult, run_task  # noqa: E402
+from qqcode.workspace.isolation import ArtifactCommandIsolation  # noqa: E402
 
 TASKS_DIR = Path(__file__).parent / "tasks"
 SHARED_TASKS_PATH = TASKS_DIR / "real_tasks_v2.json"
@@ -434,6 +436,14 @@ class RunRecord:
     # or "" when no seal was active. Lets post-hoc analysis verify that results
     # were collected under pre-registered gates rather than tuned thresholds.
     sealed_manifest_sha256: str = ""
+    # OS-isolation proof for a real-provider arm. Historical and fake
+    # receipts remain loadable with an empty object, but cannot pass formal
+    # gates that require evaluator secrecy.
+    isolation_attestation: dict[str, Any] = field(default_factory=dict)
+    # Immutable experiment plan this fixture preflight was executed under.
+    # Empty on historical receipts, which remain loadable but cannot support a
+    # new formal replay.
+    preflight_plan_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -517,6 +527,21 @@ def _sha256(text: str | None) -> str:
     if not text:
         return ""
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+_SAFE_COMPONENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+
+
+def _safe_path_component(value: object, *, field: str) -> str:
+    """Validate manifest-controlled directory names before joining paths."""
+    if not isinstance(value, str) or not _SAFE_COMPONENT_RE.fullmatch(value):
+        raise ValueError(
+            f"{field} must contain only letters, digits, '.', '_' or '-' "
+            "and be at most 128 characters"
+        )
+    if value in {".", ".."}:
+        raise ValueError(f"{field} must not be '.' or '..'")
+    return value
 
 
 _NETWORK_RE = re.compile(
@@ -778,6 +803,37 @@ def _apply_patch(workspace: Path, patch_text: str, *, is_test_patch: bool = Fals
         raise TestPatchConflictError(detail) if is_test_patch else RuntimeError(detail)
 
 
+def _candidate_tree_sha256(workspace: Path) -> str:
+    """Hash the immutable candidate surface evaluated by hidden acceptance.
+
+    Paths, file types, modes, symlink targets, and contents are all bound. Git
+    metadata and disposable runner caches are excluded because finalization and
+    evaluation exclude them too. Special files are rejected rather than opened.
+    """
+    ignored = {".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+    entries: list[tuple[str, str, int, str]] = []
+    for path in sorted(workspace.rglob("*")):
+        relative = path.relative_to(workspace)
+        if any(part in ignored for part in relative.parts) or path.suffix == ".pyc":
+            continue
+        metadata = path.lstat()
+        mode = stat.S_IMODE(metadata.st_mode)
+        if path.is_symlink():
+            kind, content = "symlink", os.readlink(path)
+        elif path.is_dir():
+            kind, content = "directory", ""
+        elif path.is_file():
+            kind = "file"
+            content = hashlib.sha256(path.read_bytes()).hexdigest()
+        else:
+            raise RuntimeError(
+                f"candidate contains unsupported special file: {relative.as_posix()}"
+            )
+        entries.append((relative.as_posix(), kind, mode, content))
+    payload = json.dumps(entries, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 # ---------------------------------------------------------------------------
 # Fixture fetch: SWE-bench (HuggingFace) + upstream_commit (git diff)
 # ---------------------------------------------------------------------------
@@ -997,9 +1053,16 @@ def _resolve_python(want: str | None) -> str:
     )
 
 
-def _ensure_venv(task: dict[str, Any], venv_cache: Path) -> Path:
+def _ensure_venv(
+    task: dict[str, Any],
+    venv_cache: Path,
+    *,
+    allow_create: bool = True,
+) -> Path:
     fx = task["fixture"]
-    key = str(fx.get("runtime_key", "default"))
+    key = _safe_path_component(
+        fx.get("runtime_key", "default"), field="fixture.runtime_key"
+    )
     packages = fx.get("runtime_packages", [])
     python_exe = _resolve_python(_required_python(fx))
 
@@ -1013,6 +1076,12 @@ def _ensure_venv(task: dict[str, Any], venv_cache: Path) -> Path:
     ))
 
     if not venv.exists() or not stamp.exists() or stamp.read_text().strip() != pkg_hash:
+        if not allow_create:
+            raise RuntimeError(
+                "isolated experiments require a matching pre-provisioned runtime; "
+                f"refusing to execute package installers after evaluator artifacts "
+                f"exist: {key}"
+            )
         if venv.exists():
             shutil.rmtree(venv)
         subprocess.run([python_exe, "-m", "venv", str(venv)], check=True)
@@ -1044,15 +1113,17 @@ def _workspace_env(task: dict[str, Any], workspace: Path) -> dict[str, str]:
     src_dir = workspace / "src"
     if src_dir.is_dir():
         python_paths.append(str(src_dir))
-    if existing := env.get("PYTHONPATH"):
-        python_paths.append(existing)
     env["PYTHONPATH"] = os.pathsep.join(python_paths)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
 def _run_prepare_commands(
-    task: dict[str, Any], workspace: Path, venv_python: Path, env: dict[str, str]
+    task: dict[str, Any],
+    workspace: Path,
+    venv_python: Path,
+    env: dict[str, str],
+    command_isolation: ArtifactCommandIsolation | None = None,
 ) -> None:
     """Run manifest prepare_commands (e.g. `setup.py --version`).
 
@@ -1062,13 +1133,22 @@ def _run_prepare_commands(
     """
     for raw_cmd in task.get("prepare_commands", []):
         cmd = [str(venv_python) if c == "{python}" else c for c in raw_cmd]
-        r = subprocess.run(
-            cmd, cwd=workspace, capture_output=True, text=True,
-            timeout=_ACCEPT_TIMEOUT, env=env,
-        )
-        if r.returncode != 0:
+        if command_isolation is not None:
+            code, stdout, stderr = command_isolation.run(
+                cmd,
+                cwd=workspace,
+                timeout=_ACCEPT_TIMEOUT,
+                env=env,
+            )
+        else:
+            r = subprocess.run(
+                cmd, cwd=workspace, capture_output=True, text=True,
+                timeout=_ACCEPT_TIMEOUT, env=env,
+            )
+            code, stdout, stderr = r.returncode, r.stdout, r.stderr
+        if code != 0:
             raise RuntimeError(
-                f"prepare command {cmd[1:]} failed: {(r.stderr + r.stdout)[:400]}"
+                f"prepare command {cmd[1:]} failed: {(stderr + stdout)[:400]}"
             )
 
 
@@ -1082,6 +1162,7 @@ def _run_acceptance(
     workspace: Path,
     test_patch: str,
     venv_python: Path,
+    command_isolation: ArtifactCommandIsolation | None = None,
 ) -> AcceptanceOutcome:
     """Copy workspace, apply hidden test patch, run acceptance command.
 
@@ -1098,7 +1179,13 @@ def _run_acceptance(
         _apply_patch(eval_dir, test_patch, is_test_patch=True)
 
         env = _workspace_env(task, eval_dir)
-        _run_prepare_commands(task, eval_dir, venv_python, env)
+        _run_prepare_commands(
+            task,
+            eval_dir,
+            venv_python,
+            env,
+            command_isolation,
+        )
 
         cmd = [
             str(venv_python) if c == "{python}" else c
@@ -1106,12 +1193,21 @@ def _run_acceptance(
         ]
 
         try:
-            r = subprocess.run(
-                cmd, cwd=eval_dir, capture_output=True, text=True,
-                timeout=_ACCEPT_TIMEOUT, env=env,
-            )
-            code, out = r.returncode, _clip(r.stdout + r.stderr, 6000)
-        except subprocess.TimeoutExpired:
+            if command_isolation is not None:
+                code, stdout, stderr = command_isolation.run(
+                    cmd,
+                    cwd=eval_dir,
+                    timeout=_ACCEPT_TIMEOUT,
+                    env=env,
+                )
+            else:
+                r = subprocess.run(
+                    cmd, cwd=eval_dir, capture_output=True, text=True,
+                    timeout=_ACCEPT_TIMEOUT, env=env,
+                )
+                code, stdout, stderr = r.returncode, r.stdout, r.stderr
+            out = _clip(stdout + stderr, 6000)
+        except (subprocess.TimeoutExpired, TimeoutError):
             code, out = -1, f"[timed out after {_ACCEPT_TIMEOUT}s]"
 
         return AcceptanceOutcome(passed=code == 0, output=out)
@@ -1128,11 +1224,27 @@ def _run_acceptance(
         shutil.rmtree(eval_dir, ignore_errors=True)
 
 
+def _invoke_acceptance(
+    task: dict[str, Any],
+    workspace: Path,
+    test_patch: str,
+    venv_python: Path,
+    command_isolation: ArtifactCommandIsolation | None,
+) -> AcceptanceOutcome:
+    """Preserve the historical four-argument evaluator seam when unisolated."""
+    if command_isolation is None:
+        return _run_acceptance(task, workspace, test_patch, venv_python)
+    return _run_acceptance(
+        task, workspace, test_patch, venv_python, command_isolation
+    )
+
+
 def _verify_fixture(
     task: dict[str, Any],
     workspace: Path,
     fixture: FixtureMaterial,
     venv_python: Path,
+    command_isolation: ArtifactCommandIsolation | None = None,
 ) -> FixtureVerification:
     """Prove a fixture fails at baseline and passes its pinned reference fix.
 
@@ -1141,8 +1253,8 @@ def _verify_fixture(
     it contains no task-id or model-specific exceptions.
     """
     try:
-        baseline = _run_acceptance(
-            task, workspace, fixture.test_patch, venv_python
+        baseline = _invoke_acceptance(
+            task, workspace, fixture.test_patch, venv_python, command_isolation
         )
     except Exception as exc:
         return FixtureVerification(
@@ -1206,8 +1318,8 @@ def _verify_fixture(
             raise RuntimeError("reference source patch is empty")
         shutil.copytree(workspace, reference, symlinks=True)
         _apply_patch(reference, fixture.source_patch, is_test_patch=False)
-        reference_outcome = _run_acceptance(
-            task, reference, fixture.test_patch, venv_python
+        reference_outcome = _invoke_acceptance(
+            task, reference, fixture.test_patch, venv_python, command_isolation
         )
     except Exception as exc:
         return FixtureVerification(
@@ -1295,6 +1407,7 @@ def _run_qqcode(
     on_candidate: Callable[[Path], None] | None = None,
     recorder: EvidenceRecorder | None = None,
     max_turns: int = 30,
+    command_isolation: ArtifactCommandIsolation | None = None,
 ) -> tuple[RunResult, float]:
     """Run QQCode and return (RunResult, duration_ms).
 
@@ -1347,6 +1460,7 @@ def _run_qqcode(
             on_candidate=candidate_observer,
             on_checkpoint=checkpoint_observer,
             max_turns=max_turns,
+            command_isolation=command_isolation,
         )
     finally:
         store.close()
@@ -1375,9 +1489,13 @@ def _run_one(
     reasoning_effort: str | None = None,
     max_turns: int = 30,
     sealed_manifest_sha256: str = "",
+    command_isolation: ArtifactCommandIsolation | None = None,
+    isolation_plan_sha256: str = "",
 ) -> RunRecord:
     workspace = run_dir / "workspace"
     base = _empty_run_record(task, mode_label, order, cycle, sealed_manifest_sha256)
+    if not execute:
+        base.preflight_plan_sha256 = isolation_plan_sha256
 
     try:
         # Provision a fresh worktree
@@ -1389,7 +1507,11 @@ def _run_one(
         # Importability comes from PYTHONPATH in _workspace_env instead.
         # Materialise build artefacts (e.g. _version.py) before the timed run
         _run_prepare_commands(
-            task, workspace, venv_python, _workspace_env(task, workspace)
+            task,
+            workspace,
+            venv_python,
+            _workspace_env(task, workspace),
+            command_isolation,
         )
     except Exception as exc:
         err = str(exc)
@@ -1398,7 +1520,9 @@ def _run_one(
         return base
 
     if not execute:
-        verification = _verify_fixture(task, workspace, fixture, venv_python)
+        verification = _verify_fixture(
+            task, workspace, fixture, venv_python, command_isolation
+        )
         base.baseline_failed = verification.baseline_failed
         base.reference_passed = verification.reference_passed
         base.preflight_ready = verification.ready
@@ -1412,11 +1536,29 @@ def _run_one(
             f"{verification.reference_output}",
             1200,
         )
+        if command_isolation is not None:
+            commands_quiescent = command_isolation.assert_quiescent()
+            isolation_receipt = command_isolation.receipt()
+            base.isolation_attestation = {
+                "status": "preflight_verified",
+                "plan_sha256": isolation_plan_sha256,
+                "task_id": str(task["id"]),
+                "protocol": command_isolation.protocol,
+                "backend": command_isolation.backend,
+                "policy_sha256": command_isolation.policy_sha256,
+                "backend_executable_sha256": isolation_receipt[
+                    "backend_executable_sha256"
+                ],
+                "host_os_version": isolation_receipt["host_os_version"],
+                "commands_quiescent": commands_quiescent,
+            }
         return base
 
     # --- timed agent run ---
     qqcode_mode = _MODE_MAP.get(mode_label, "auto")
     candidate_outcome: AcceptanceOutcome | None = None
+    frozen_candidate: Path | None = None
+    frozen_candidate_sha256 = ""
 
     def evaluate_candidate(candidate: Path) -> None:
         nonlocal candidate_outcome
@@ -1428,6 +1570,20 @@ def _run_one(
             candidate_outcome = AcceptanceOutcome(
                 passed=False, output=f"[eval error: {exc}]"
             )
+
+    def freeze_candidate(candidate: Path) -> None:
+        """Copy the public candidate without loading any evaluator secret."""
+        nonlocal frozen_candidate, frozen_candidate_sha256
+        target = run_dir / "frozen_candidate"
+        shutil.rmtree(target, ignore_errors=True)
+        before = _candidate_tree_sha256(candidate)
+        shutil.copytree(candidate, target, symlinks=True)
+        after = _candidate_tree_sha256(target)
+        if before != after:
+            shutil.rmtree(target, ignore_errors=True)
+            raise RuntimeError("candidate changed while it was being frozen")
+        frozen_candidate = target
+        frozen_candidate_sha256 = after
 
     # Opened before the run and closed in `finally`, so an exception mid-run
     # still leaves the events and candidate patches already on disk.
@@ -1443,9 +1599,17 @@ def _run_one(
                 model=model,
                 provider=provider,
                 reasoning_effort=reasoning_effort,
-                on_candidate=evaluate_candidate,
+                # With OS isolation, hidden evaluation is a strict second
+                # phase after run_task has destroyed every agent shadow. The
+                # finalized outer candidate is then immutable to the agent.
+                on_candidate=(
+                    freeze_candidate
+                    if command_isolation is not None
+                    else evaluate_candidate
+                ),
                 recorder=recorder,
                 max_turns=max_turns,
+                command_isolation=command_isolation,
             )
         except Exception as exc:
             base.error = f"agent error: {exc}"
@@ -1512,9 +1676,58 @@ def _run_one(
 
     # --- evaluate: apply hidden test + run acceptance ---
     try:
-        outcome = candidate_outcome or _run_acceptance(
-            task, workspace, fixture.test_patch, venv_python
+        generation_closed_before_evaluation = False
+        if command_isolation is not None:
+            generation_closed_before_evaluation = (
+                command_isolation.assert_quiescent()
+            )
+            if not getattr(result, "command_isolation_verified", False):
+                raise RuntimeError(
+                    "agent result lacks verified command-isolation evidence"
+                )
+            if not getattr(result, "standalone_git_verified", False):
+                raise RuntimeError(
+                    "agent result lacks standalone Git evidence"
+                )
+        evaluation_candidate = frozen_candidate or workspace
+        candidate_sha256 = (
+            frozen_candidate_sha256
+            or _candidate_tree_sha256(evaluation_candidate)
         )
+        if command_isolation is not None:
+            isolation_receipt = command_isolation.receipt()
+            base.isolation_attestation = {
+                "status": "verified",
+                "plan_sha256": isolation_plan_sha256,
+                "arm_id": f"{task['id']}:{mode_label}:{order}",
+                "protocol": command_isolation.protocol,
+                "backend": command_isolation.backend,
+                "policy_sha256": command_isolation.policy_sha256,
+                "backend_executable_sha256": isolation_receipt[
+                    "backend_executable_sha256"
+                ],
+                "host_os_version": isolation_receipt["host_os_version"],
+                "candidate_sha256": candidate_sha256,
+                "generation_closed_before_evaluation": (
+                    generation_closed_before_evaluation
+                ),
+                "standalone_git": bool(
+                    getattr(result, "standalone_git_verified", False)
+                ),
+            }
+        outcome = candidate_outcome or _invoke_acceptance(
+            task,
+            evaluation_candidate,
+            fixture.test_patch,
+            venv_python,
+            command_isolation,
+        )
+        if _candidate_tree_sha256(evaluation_candidate) != candidate_sha256:
+            raise RuntimeError("candidate changed while hidden acceptance was running")
+        if command_isolation is not None:
+            base.isolation_attestation[
+                "evaluated_candidate_sha256"
+            ] = candidate_sha256
         baseline_outcome: AcceptanceOutcome | None = None
         if (
             candidate_outcome is not None
@@ -1523,8 +1736,12 @@ def _run_one(
             and not _harness_ran(outcome.output)
         ):
             try:
-                baseline_outcome = _run_acceptance(
-                    task, workspace, fixture.test_patch, venv_python
+                baseline_outcome = _invoke_acceptance(
+                    task,
+                    evaluation_candidate,
+                    fixture.test_patch,
+                    venv_python,
+                    command_isolation,
                 )
             except Exception as exc:
                 baseline_outcome = AcceptanceOutcome(
@@ -2128,12 +2345,24 @@ def main(argv: list[str] | None = None) -> int:
     if violations:
         print(task_contract.format_violations(violations))
         return 1
+    try:
+        for task in tasks:
+            _safe_path_component(task.get("id"), field="task.id")
+            fixture = task.get("fixture")
+            if isinstance(fixture, dict):
+                _safe_path_component(
+                    fixture.get("runtime_key", "default"),
+                    field=f"{task['id']}.fixture.runtime_key",
+                )
+    except ValueError as exc:
+        print(exc)
+        return 1
 
     local_artifact_ids = _local_artifact_task_ids(tasks)
     if args.execute and local_artifact_ids:
         print(
-            "--execute blocks local_artifact fixtures until evaluator artifacts "
-            "have OS-level isolation; use the offline fake calibration only. "
+            "--execute blocks local_artifact fixtures because this legacy runner "
+            "does not emit isolation attestations; use run_paired_experiment.py. "
             f"Tasks: {', '.join(local_artifact_ids)}"
         )
         return 1
@@ -2284,7 +2513,7 @@ def main(argv: list[str] | None = None) -> int:
             current_derivability=file_receipt(DERIVABILITY_PATH),
         )
         write_json_atomic(out_dir / "audit.json", receipt_audit)
-        return receipt_audit
+        return cast(dict[str, object], receipt_audit)
 
     # Leave an auditable incomplete receipt even if fixture fetching or setup
     # fails before the first scheduled run starts.
