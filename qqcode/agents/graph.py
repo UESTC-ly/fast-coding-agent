@@ -37,10 +37,11 @@ from qqcode.models.protocol import (
     ToolSpec,
     ToolUseContent,
 )
+from qqcode.safety.guards import PermissionMode
 from qqcode.skills.index import SkillIndex
 from qqcode.tools.artifacts import InMemoryArtifactStore
 from qqcode.tools.builtins import TOOL_FINISH
-from qqcode.tools.executor import SpawnCallback, ToolExecutor
+from qqcode.tools.executor import CommandConfirmCallback, SpawnCallback, ToolExecutor
 from qqcode.tools.registry import ToolRegistry
 from qqcode.workspace.protocol import Workspace
 
@@ -59,6 +60,8 @@ class AgentState(TypedDict):
     consecutive_empty: int
     last_error_key: str   # first 200 chars of last error, for streak detection
     error_streak: int
+    recovery_count: int
+    requires_repository_change: bool
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +76,14 @@ def _make_call_model(
     phase: Phase = "fullagent",
     on_event: EventCallback | None = None,
 ) -> Any:
+    def bounded_messages(messages: list[Msg]) -> list[Msg]:
+        if len(messages) <= 14:
+            return messages
+        start = max(2, len(messages) - 12)
+        if start > 2 and messages[start].role is Role.TOOL:
+            start -= 1
+        return messages[:2] + messages[start:]
+
     def call_model(state: AgentState) -> dict[str, Any]:
         if state["finish_reason"]:
             return {}
@@ -84,7 +95,7 @@ def _make_call_model(
 
         try:
             completion = client.invoke(
-                messages=state["messages"],
+                messages=bounded_messages(state["messages"]),
                 tools=tools,
                 budget=Budget(max_tokens=4096),
                 tier=model_tier,
@@ -94,6 +105,14 @@ def _make_call_model(
             return {"finish_reason": "budget"}
         except Exception as exc:
             return {"finish_reason": "error", "finish_summary": f"{type(exc).__name__}: {exc}"}
+
+        if completion.stop_reason == "max_tokens":
+            return {
+                "messages": [Msg(role=Role.ASSISTANT, content=completion.content)],
+                "turns_used": state["turns_used"] + 1,
+                "finish_reason": "truncated",
+                "finish_summary": "Model response was truncated before completion.",
+            }
 
         assistant_msg = Msg(role=Role.ASSISTANT, content=completion.content)
         tool_calls = [b for b in completion.content if isinstance(b, ToolUseContent)]
@@ -135,7 +154,11 @@ def _make_call_model(
                 return {
                     "messages": [assistant_msg],
                     "turns_used": state["turns_used"] + 1,
-                    "finish_reason": "explicit",
+                    "finish_reason": (
+                        "no_changes"
+                        if state["requires_repository_change"] and not state["files_touched"]
+                        else "explicit"
+                    ),
                     "finish_summary": summary,
                     "consecutive_empty": 0,
                 }
@@ -158,7 +181,9 @@ def _make_call_model(
                     "messages": [assistant_msg],
                     "turns_used": turn,
                     "consecutive_empty": 0,
-                    "finish_reason": "direct_response",
+                    "finish_reason": (
+                        "no_changes" if state["requires_repository_change"] else "direct_response"
+                    ),
                     "finish_summary": response_text,
                 }
 
@@ -201,6 +226,8 @@ def _make_run_tools(executor: ToolExecutor, on_event: EventCallback | None = Non
         results: list[ContentBlock] = []
         last_error_key = state["last_error_key"]
         error_streak = state["error_streak"]
+        recovery_count = state["recovery_count"]
+        recovery_prompt = False
         finish_reason = ""
         turn = state["turns_used"]
 
@@ -227,6 +254,12 @@ def _make_run_tools(executor: ToolExecutor, on_event: EventCallback | None = Non
                        else str(result.content)[:200])
                 if key == last_error_key:
                     error_streak += 1
+                    if error_streak >= 3 and recovery_count < 1:
+                        recovery_count += 1
+                        recovery_prompt = True
+                        error_streak = 0
+                        last_error_key = ""
+                        break
                     if error_streak >= 3:
                         finish_reason = "stuck"
                         break
@@ -242,12 +275,24 @@ def _make_run_tools(executor: ToolExecutor, on_event: EventCallback | None = Non
         # "tool_call_id": ...}` for Role.TOOL and silently drops
         # ToolResultContent from any other role.
         tool_msg = Msg(role=Role.TOOL, content=list[ContentBlock](results))
+        next_messages: list[Msg] = [tool_msg]
+        if recovery_prompt:
+            next_messages.append(
+                Msg(
+                    role=Role.USER,
+                    content=[TextContent(text=(
+                        "The same tool error repeated. Change strategy now; "
+                        "use a different tool or inspect a different path."
+                    ))],
+                )
+            )
         files = list(state["files_touched"]) + list(executor.files_touched)
         return {
-            "messages": [tool_msg],
+            "messages": next_messages,
             "files_touched": files,
             "last_error_key": last_error_key,
             "error_streak": error_streak,
+            "recovery_count": recovery_count,
             "finish_reason": finish_reason,
         }
 
@@ -328,6 +373,10 @@ def make_spawn_callback(
     client: BilledClient,
     skill_index: SkillIndex,
     registry: ToolRegistry,
+    *,
+    permission_mode: PermissionMode = "confirm",
+    command_confirm: CommandConfirmCallback | None = None,
+    command_env: dict[str, str] | None = None,
 ) -> SpawnCallback:
     """Return a SpawnCallback that runs sub-agents as nested LangGraph graphs."""
     from qqcode.agents.subagent import get_preset  # avoid circular import at module level
@@ -342,6 +391,9 @@ def make_spawn_callback(
         sub_executor = ToolExecutor(
             workspace, store, skill_index,
             spawn_callback=None,  # sub-agents cannot spawn further
+            permission_mode=permission_mode,
+            command_confirm=command_confirm,
+            command_env=command_env,
         )
 
         sub_tools = registry.specs_for(tier="subagent", allowed_tools=spec.allowed_tools)
@@ -370,6 +422,8 @@ def make_spawn_callback(
             "consecutive_empty": 0,
             "last_error_key": "",
             "error_streak": 0,
+            "recovery_count": 0,
+            "requires_repository_change": False,
         }
 
         sub_graph = _compile_graph(client, sub_executor, sub_tools, spec.model_tier, phase="subagent")

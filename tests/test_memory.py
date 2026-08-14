@@ -324,7 +324,10 @@ class TestRouteOffline:
         assert route_offline(t, self.defaults) == FULLAGENT
 
     def test_l0_length_still_triggers_at_same_threshold(self) -> None:
-        t = _fa_trace(task_length=600, l0_reason="L0: Task length 600 exceeds FastPath budget")
+        t = _fa_trace(
+            task_length=1_000,
+            l0_reason="L0: Task length 1000 exceeds FastPath budget",
+        )
         assert route_offline(t, self.defaults) == FULLAGENT
 
     def test_l0_length_becomes_indeterminate_when_threshold_raised(self) -> None:

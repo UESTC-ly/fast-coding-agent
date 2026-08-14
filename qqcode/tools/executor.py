@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from qqcode.models.protocol import ToolResultContent, ToolUseContent
-from qqcode.safety.guards import CommandGuard, PathGuard
+from qqcode.safety.guards import CommandGuard, PathGuard, PermissionMode
 from qqcode.skills.index import SkillIndex
 from qqcode.tools.artifacts import (
     DEFAULT_RESULT_POLICY,
@@ -40,6 +40,7 @@ from qqcode.tools.registry import MCP_PREFIX
 from qqcode.workspace.protocol import Workspace
 
 SpawnCallback = Callable[[str, str], str]
+CommandConfirmCallback = Callable[[tuple[str, ...]], bool]
 
 
 class ToolExecutor:
@@ -54,6 +55,9 @@ class ToolExecutor:
         policy: ResultPolicy = DEFAULT_RESULT_POLICY,
         spawn_callback: SpawnCallback | None = None,
         mcp_client: MCPClient | None = None,
+        permission_mode: PermissionMode = "confirm",
+        command_confirm: CommandConfirmCallback | None = None,
+        command_env: dict[str, str] | None = None,
     ):
         self._workspace = workspace
         self._store = store
@@ -61,6 +65,11 @@ class ToolExecutor:
         self._policy = policy
         self._spawn_callback = spawn_callback
         self._mcp_client = mcp_client
+        if permission_mode not in {"confirm", "full"}:
+            raise ValueError(f"Unknown command permission mode: {permission_mode!r}")
+        self._permission_mode = permission_mode
+        self._command_confirm = command_confirm
+        self._command_env = dict(command_env or {})
         self._path_guard = PathGuard(Path(workspace.root))
         self._command_guard = CommandGuard()
         self._files_touched: set[str] = set()
@@ -190,8 +199,17 @@ class ToolExecutor:
         timeout = min(float(args.get("timeout", 30.0)), MAX_COMMAND_TIMEOUT)
         try:
             argv = [str(c) for c in cmd]
-            self._command_guard.validate(argv)
-            exit_code, stdout, stderr = self._workspace.run_command(argv, timeout=timeout)
+            allow_unlisted = self._permission_mode == "full"
+            if not allow_unlisted and self._command_guard.requires_confirmation(argv):
+                if self._command_confirm is None or not self._command_confirm(tuple(argv)):
+                    return f"Command not approved: {' '.join(argv)}", True
+                allow_unlisted = True
+            exit_code, stdout, stderr = self._workspace.run_command(
+                argv,
+                timeout=timeout,
+                env=self._command_env,
+                allow_unlisted=allow_unlisted,
+            )
             out = f"exit={exit_code}\n{stdout}\n{stderr}".strip()
             return out, exit_code != 0
         except Exception as exc:

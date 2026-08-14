@@ -26,8 +26,8 @@ Tasks are audited by **execution** — every baseline, reference, alternate, and
 ```
 benchmarks/contract_suite/
 ├── spec.py              ContractTask dataclass
-├── tasks_simple.py      5 tasks: bounded local behavior changes
-├── tasks_medium.py      2 tasks: multi-branch or subsystem semantic changes
+├── tasks_simple.py      10 tasks: bounded local behavior changes
+├── tasks_medium.py      8 tasks: multi-branch or subsystem semantic changes
 └── build.py             Audit runner and suite builder
 
 tests/
@@ -36,16 +36,27 @@ tests/
 
 ## Current Registry
 
-**Simple tier (5 tasks):**
+**Simple tier (10 tasks):**
 - `cfg-flag-truthy-parse`: Parse boolean config flags with Python truthiness
+- `duration-suffix-to-seconds`: Parse duration suffixes into seconds
 - `range-clamp-bounds`: Clamp numeric values to a valid range
 - `seq-dedupe-preserve-order`: Deduplicate list while preserving first occurrence order
+- `list-partition-predicate`: Partition a sequence by a predicate
 - `text-truncate-ellipsis-width`: Truncate text with ellipsis respecting width limit
-- `querystring-repeat-and-empty`: Handle repeated and empty query string parameters
+- `bytes-human-readable-unit`: Format byte counts using readable units
+- `fault-retryable-classification`: Classify retryable failures
+- `csv-field-quote-escape`: Quote and escape CSV fields
+- `slug-collapse-and-trim`: Normalize and trim slugs
 
-**Medium tier (2 tasks):**
+**Medium tier (8 tasks):**
 - `config-deep-merge-override`: Deep-merge nested config dicts with override semantics
 - `retry-backoff-schedule`: Implement exponential backoff with jitter for retries
+- `querystring-repeat-and-empty`: Handle repeated and empty query string parameters
+- `pool-state-lifecycle`: Enforce pool state transitions
+- `diagnostic-redact-credentials`: Redact credentials from diagnostics
+- `codec-roundtrip-type-fidelity`: Preserve types through codec round trips
+- `cli-flag-terminator-and-values`: Parse CLI terminators and values
+- `registry-duplicate-and-legacy-alias`: Reject duplicate registry entries and support legacy aliases
 
 All tasks are stdlib-only (no external dependencies) to eliminate venv/package variability.
 
@@ -90,7 +101,7 @@ python -m benchmarks.fastpath_report \
 ## Testing
 
 ```bash
-# Run contract suite tests (includes 7 admission audits by execution)
+# Run contract suite tests (includes 18 admission audits by execution)
 pytest tests/test_contract_suite.py -v
 
 # Quick registry audit
@@ -114,9 +125,9 @@ External dependencies introduce venv build failures, version conflicts, and pack
 
 A task whose mutants pass acceptance, or whose alternates fail it, would score implementation details rather than behavior. The only way to prove the fixture is sound is to **run every variant**.
 
-### Why 5+2 instead of 60+60?
+### Why 18 instead of 60+60?
 
-This is a **starter registry**. The admission contract and audit infrastructure are expensive to build correctly; the task authoring is cheap once the contract is locked. 7 tasks provide enough strata diversity to validate the three-gate statistical tests and can be expanded incrementally.
+The official product test set is the current 18-task registry: 10 simple and 8 medium tasks. It is deliberately not a 60+60 suite. The admission contract and audit infrastructure are reusable, while each task remains independently executable and reviewable.
 
 ### Why separate simple/medium registries?
 

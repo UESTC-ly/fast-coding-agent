@@ -53,6 +53,43 @@ def _load_benchmark_module() -> Any:
 bench = _load_benchmark_module()
 
 
+class TestIsolatedRuntimeProvisioning:
+    def test_stdlib_runtime_can_be_created_after_isolation_is_planned(
+        self, tmp_path: Path
+    ) -> None:
+        task = {
+            "fixture": {
+                "runtime_key": "contract-suite-stdlib",
+                "runtime_packages": [],
+            }
+        }
+
+        python = bench._ensure_venv(
+            task,
+            tmp_path / "venvs",
+            allow_create=False,
+        )
+
+        assert python.is_file()
+
+    def test_dependency_runtime_still_requires_preprovisioning(
+        self, tmp_path: Path
+    ) -> None:
+        task = {
+            "fixture": {
+                "runtime_key": "third-party-runtime",
+                "runtime_packages": ["example-package==1.0"],
+            }
+        }
+
+        with pytest.raises(RuntimeError, match="pre-provisioned runtime"):
+            bench._ensure_venv(
+                task,
+                tmp_path / "venvs",
+                allow_create=False,
+            )
+
+
 class TestBenchmarkEntryPointReceipts:
     def test_composed_suite_loads_manifests_without_copying_tasks(
         self, tmp_path: Path
@@ -1199,6 +1236,7 @@ class TestCandidateObserverTiming:
         result = SimpleNamespace(success=True)
 
         def fake_run_task(**kwargs: Any) -> Any:
+            assert kwargs["command_env"] == {"PATH": "/task/runtime/bin"}
             kwargs["on_candidate"](tmp_path)
             return result
 
@@ -1213,10 +1251,77 @@ class TestCandidateObserverTiming:
             config=object(),
             results_dir=tmp_path,
             on_candidate=lambda _candidate: None,
+            command_env={"PATH": "/task/runtime/bin"},
         )
 
         assert got is result
         assert duration_ms == 8_000
+
+    def test_run_one_binds_agent_commands_to_the_task_runtime(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Cache:
+            def checkout(self, _url: str, _commit: str, dest: Path) -> None:
+                dest.mkdir(parents=True)
+                (dest / "app.py").write_text("VALUE = 1\n")
+
+        captured: dict[str, str] = {}
+
+        def fake_run_qqcode(
+            statement: str,
+            workspace: Path,
+            mode: str,
+            config: Any,
+            results_dir: Path,
+            **kwargs: Any,
+        ) -> tuple[Any, float]:
+            del statement, mode, config, results_dir
+            captured.update(kwargs["command_env"])
+            kwargs["on_candidate"](workspace)
+            return SimpleNamespace(
+                success=True,
+                mode_used="fullagent",
+                finish_reason="explicit",
+                turns_used=1,
+                ledger=CostLedger(),
+                error=None,
+            ), 1.0
+
+        monkeypatch.setattr(bench, "_run_qqcode", fake_run_qqcode)
+        monkeypatch.setattr(
+            bench,
+            "_run_acceptance",
+            lambda *_args: bench.AcceptanceOutcome(passed=True, output="1 passed"),
+        )
+        runtime_python = tmp_path / "venvs" / "task-runtime" / "bin" / "python"
+
+        record = bench._run_one(
+            task={
+                "id": "runtime-bound-agent",
+                "category": "simple",
+                "repository_url": "unused",
+                "base_commit": "unused",
+                "fixture": {
+                    "runtime_environment": {"TASK_SETTING": "enabled"},
+                },
+            },
+            fixture=bench.FixtureMaterial(
+                test_patch="", source_patch="", agent_statement="fix app"
+            ),
+            mode_label="full",
+            order="AB",
+            cycle=1,
+            cache=Cache(),
+            venv_python=runtime_python,
+            run_dir=tmp_path / "run",
+            config=object(),
+            execute=True,
+        )
+
+        assert record.behavioral_complete is True
+        assert captured["PATH"].split(os.pathsep)[0] == str(runtime_python.parent)
+        assert captured["TASK_SETTING"] == "enabled"
+        assert captured["PYTHONDONTWRITEBYTECODE"] == "1"
 
 
 class TestFocusedScheduling:

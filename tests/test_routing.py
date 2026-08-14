@@ -32,12 +32,41 @@ def test_l0_forces_fullagent_on_complex_keyword() -> None:
 def test_l0_forces_fullagent_on_long_task() -> None:
     """L0 detects task length exceeding FastPath budget."""
     index = SkillIndex()
-    long_task = "x" * 600  # > MAX_FASTPATH_TASK_LENGTH (500)
+    long_task = "x" * 901
     result = route_task(long_task, index, client=None)
 
     assert result.decision == RoutingDecision.FULLAGENT
     assert result.confidence == 1.0
     assert "exceeds FastPath budget" in result.reasoning
+
+
+def test_l0_allows_bounded_formal_task_length_to_reach_l1() -> None:
+    """Task prose under the calibrated budget must be judged by semantics."""
+    client = Mock(spec=BilledClient)
+    client.invoke.return_value = Completion(
+        content=[
+            ToolUseContent(
+                id="call_1",
+                name="classify_task",
+                input={
+                    "decision": "fastpath",
+                    "confidence": 0.95,
+                    "files": ["bounded.py"],
+                    "reasoning": "bounded local edit",
+                },
+            )
+        ],
+        stop_reason="tool_use",
+        usage=Usage(input_tokens=100, output_tokens=50),
+        raw={},
+    )
+    task = "Fix bounded.py. " + ("x" * 780)
+
+    result = route_task(task, SkillIndex(), client=client)
+
+    assert len(task) < 900
+    assert client.invoke.called
+    assert result.decision is RoutingDecision.FASTPATH
 
 
 def test_l0_respects_skill_routing_hint_full() -> None:
@@ -115,6 +144,7 @@ def test_l1_classifier_called_when_l0_insufficient() -> None:
     assert "Unknown exact file names alone" in system_text
     assert "post-patch verification" in system_text
     assert "Do not choose FullAgent merely because code must be edited" in system_text
+    assert "Do not include test files unless the request explicitly asks" in system_text
 
     # L2 accepted L1 decision
     assert result.decision == RoutingDecision.FASTPATH

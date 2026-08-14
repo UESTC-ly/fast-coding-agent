@@ -24,6 +24,10 @@ from benchmarks.contract_suite.build import (
 from benchmarks.contract_suite.spec import ContractTask
 from benchmarks.contract_suite.tasks_medium import MEDIUM_TASKS
 from benchmarks.contract_suite.tasks_simple import SIMPLE_TASKS
+from qqcode.models.billing import BilledClient
+from qqcode.models.protocol import Completion, CostLedger, ToolUseContent, Usage
+from qqcode.routing import RoutingDecision, route_task
+from qqcode.skills import SkillIndex
 
 
 class TestRegistryShape:
@@ -236,6 +240,13 @@ class TestBuildOutputs:
         assert data["lifecycle"]["status"] == "active"
         assert len(data["tasks"]) == 1
 
+        checks = out / "baseline" / ".qqcode" / "checks.toml"
+        assert checks.is_file()
+        checks_text = checks.read_text()
+        assert "test_settings_flag_public.py" in checks_text
+        assert "test_settings_flag_hidden.py" not in checks_text
+        assert 'paths = ["settings_flag.py"]' in checks_text
+
         entry = data["tasks"][0]
         task = SIMPLE_TASKS[0]
         assert entry["id"] == task.task_id
@@ -251,6 +262,54 @@ class TestBuildOutputs:
             patch = out / entry["fixture"][field]
             assert patch.is_file(), field
             assert patch.read_text().strip()
+
+    def test_generated_public_checks_remove_verification_gate_for_bounded_tasks(
+        self, tmp_path: Path
+    ) -> None:
+        """External hidden evaluation must not be the router's verification gate.
+
+        Every admitted statement is an explicit one-file behavioral change.
+        L0 must let these tasks reach semantic classification, while the public
+        check prevents external hidden evaluation from becoming a routing gate.
+        """
+        manifest = build_suite(tmp_path / "suite")
+        data = json.loads(manifest.read_text())
+
+        # Use a separate adapter per task so the test remains independent of
+        # any call ordering or mutable provider state.
+        def adapter_for(paths: list[str]) -> object:
+            class TaskAdapter:
+                def invoke(self, messages: object, **kwargs: object) -> Completion:
+                    del messages, kwargs
+                    return Completion(
+                        content=[
+                            ToolUseContent(
+                                id="route",
+                                name="classify_task",
+                                input={
+                                    "decision": "fastpath",
+                                    "confidence": 0.99,
+                                    "files": paths,
+                                    "reasoning": "bounded local edit",
+                                },
+                            )
+                        ],
+                        stop_reason="tool_use",
+                        usage=Usage(input_tokens=1, output_tokens=1),
+                        raw={},
+                    )
+
+            return TaskAdapter()
+
+        for task in data["tasks"]:
+            result = route_task(
+                task["source_statement"],
+                SkillIndex(),
+                BilledClient(adapter_for(task["allowed_paths"]), ledger=CostLedger()),
+                repo=manifest.parent / "baseline",
+            )
+            assert len(task["source_statement"]) < 900, task["id"]
+            assert result.decision is RoutingDecision.FASTPATH, task["id"]
 
     def test_patch_digests_match_emitted_files(self, tmp_path: Path) -> None:
         """A stale digest would fail at load time, not at run time."""

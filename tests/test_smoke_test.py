@@ -94,6 +94,7 @@ def test_main_writes_auditable_smoke_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ledger = CostLedger()
+    fake_fingerprint = {"commit": "abc123", "dirty": False}
     monkeypatch.setattr(smoke.Config, "from_env", lambda: object())
     monkeypatch.setattr(
         smoke,
@@ -102,6 +103,11 @@ def test_main_writes_auditable_smoke_receipt(
             [smoke.CheckResult(name="probe", ok=True, detail="ok")],
             ledger,
         ),
+    )
+    monkeypatch.setattr(
+        smoke,
+        "capture_git_fingerprint",
+        lambda _path: fake_fingerprint,
     )
     output = tmp_path / "smoke.json"
 
@@ -125,3 +131,4 @@ def test_main_writes_auditable_smoke_receipt(
     assert receipt["model"] == "model-x"
     assert receipt["checks"] == [{"name": "probe", "ok": True, "detail": "ok"}]
     assert receipt["source_pre"] == receipt["source_post"]
+    assert receipt["source_pre"] == fake_fingerprint

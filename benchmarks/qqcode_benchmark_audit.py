@@ -52,6 +52,16 @@ def capture_git_fingerprint(repo: Path) -> dict[str, object]:
         untracked_digest.update(b"\0")
         if path.is_symlink():
             untracked_digest.update(os.fsencode(os.readlink(path)))
+        elif path.is_dir():
+            for child in sorted(path.rglob("*"), key=lambda item: os.fsencode(item)):
+                relative = child.relative_to(repo)
+                untracked_digest.update(os.fsencode(relative))
+                untracked_digest.update(b"\0")
+                if child.is_symlink():
+                    untracked_digest.update(os.fsencode(os.readlink(child)))
+                elif child.is_file():
+                    untracked_digest.update(child.read_bytes())
+                untracked_digest.update(b"\0")
         else:
             untracked_digest.update(path.read_bytes())
         untracked_digest.update(b"\0")

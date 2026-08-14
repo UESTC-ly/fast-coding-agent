@@ -24,8 +24,10 @@ from qqcode.models.protocol import CostLedger, ModelTier
 from qqcode.review import ConfirmCallback, build_review
 from qqcode.routing import RoutingDecision, execute_fastpath, route_task
 from qqcode.routing.fastpath import FastPathInput, build_escalation_context
+from qqcode.safety.guards import PermissionMode
 from qqcode.skills.index import SkillIndex
 from qqcode.tools.builtins import default_registry
+from qqcode.tools.executor import CommandConfirmCallback
 from qqcode.verification.project_checks import VerificationResult, verify_project_candidate
 from qqcode.workspace.isolation import ArtifactCommandIsolation
 from qqcode.workspace.worktree import Seed, WorktreeWorkspace
@@ -106,6 +108,10 @@ def run_task(
     on_candidate: CandidateCallback | None = None,
     on_checkpoint: CheckpointCallback | None = None,
     command_isolation: ArtifactCommandIsolation | None = None,
+    permission_mode: PermissionMode = "confirm",
+    command_confirm: CommandConfirmCallback | None = None,
+    command_env: dict[str, str] | None = None,
+    max_validation_repairs: int = 2,
 ) -> RunResult:
     """Run a task against a repository.
 
@@ -225,6 +231,10 @@ def run_task(
             history=history, on_event=on_event, on_candidate=candidate_observer,
             on_checkpoint=checkpoint_observer,
             command_isolation=command_isolation,
+            permission_mode=permission_mode,
+            command_confirm=command_confirm,
+            command_env=command_env,
+            max_validation_repairs=max_validation_repairs,
         )
         _finalise_trace(record, result, ledger, agent_elapsed(), trace_store)
         return result
@@ -242,6 +252,9 @@ def run_task(
             on_candidate=candidate_observer,
             on_checkpoint=checkpoint_observer,
             command_isolation=command_isolation,
+            command_env=command_env,
+            permission_mode=permission_mode,
+            command_confirm=command_confirm,
         )
         if fp_result is not None:
             _finalise_trace(record, fp_result, ledger, agent_elapsed(), trace_store)
@@ -292,6 +305,9 @@ def run_task(
             on_candidate=candidate_observer,
             on_checkpoint=checkpoint_observer,
             command_isolation=command_isolation,
+            command_env=command_env,
+            permission_mode=permission_mode,
+            command_confirm=command_confirm,
         )
         if fp_result is not None:
             _finalise_trace(record, fp_result, ledger, agent_elapsed(), trace_store)
@@ -322,6 +338,10 @@ def run_task(
         history=history, on_event=on_event, on_candidate=candidate_observer,
         on_checkpoint=checkpoint_observer,
         command_isolation=command_isolation,
+        permission_mode=permission_mode,
+        command_confirm=command_confirm,
+        command_env=command_env,
+        max_validation_repairs=max_validation_repairs,
     )
     if esc:
         result = replace(result, escalated_from_fastpath=True)
@@ -362,7 +382,7 @@ def _accepted_by_user(
         source=source,
         shadow=shadow,
     )
-    return confirm(review)
+    return bool(confirm(review))
 
 
 def _try_fastpath(
@@ -384,6 +404,9 @@ def _try_fastpath(
     on_candidate: CandidateCallback | None = None,
     on_checkpoint: CheckpointCallback | None = None,
     command_isolation: ArtifactCommandIsolation | None = None,
+    command_env: dict[str, str] | None = None,
+    permission_mode: PermissionMode = "confirm",
+    command_confirm: CommandConfirmCallback | None = None,
 ) -> tuple[RunResult | None, str]:
     """Attempt FastPath in a fresh shadow workspace.
 
@@ -414,7 +437,12 @@ def _try_fastpath(
         acceptance_verified = fp.success and harness is not None and len(harness) > 0
 
         if fp.success and require_verification:
-            verification = verify_project_candidate(repo, workspace, fp.changed_files)
+            verification = verify_project_candidate(
+                repo,
+                workspace,
+                fp.changed_files,
+                env=command_env,
+            )
             if verification.status == "verification_unavailable" and acceptance_verified:
                 emit(
                     on_event,
@@ -592,6 +620,10 @@ def _run_fullagent(
     on_candidate: CandidateCallback | None = None,
     on_checkpoint: CheckpointCallback | None = None,
     command_isolation: ArtifactCommandIsolation | None = None,
+    permission_mode: PermissionMode = "confirm",
+    command_confirm: CommandConfirmCallback | None = None,
+    command_env: dict[str, str] | None = None,
+    max_validation_repairs: int = 2,
 ) -> RunResult:
     with WorktreeWorkspace(
         repo,
@@ -623,54 +655,82 @@ def _run_fullagent(
                     on_checkpoint(f"turn-{turn}", turn, workspace.root)
                     last_turn = turn
 
-        inp = FullAgentInput(
-            task=task,
-            baseline=baseline,
-            skill_index=skill_index,
-            tool_registry=default_registry(),
-            escalation_context=escalation_context,
-            max_turns=max_turns,
-            model_tier=ModelTier.BALANCED,
-            history=history,
-            on_event=observed_event,
-        )
-        try:
-            fa = execute_full_agent(inp, workspace, client)
-        except BaseException:
-            # The shadow is about to be destroyed by the `with` block as the
-            # exception unwinds. Preserve whatever the agent had produced;
-            # without this an aborted run leaves no patch evidence at all.
-            if on_checkpoint is not None:
-                on_checkpoint("fullagent_aborted", 0, workspace.root)
-            raise
-
-        if on_checkpoint is not None:
-            on_checkpoint(f"fullagent_{fa.finish_reason}", fa.turns_used, workspace.root)
-
-        if on_candidate is not None:
-            on_candidate(workspace.root)
-
-        if not fa.success:
-            return RunResult(
-                success=False, mode_used="fullagent", finish_reason=fa.finish_reason,
-                changed_files=fa.changed_files, reasoning=fa.reasoning,
-                ledger=ledger, error=fa.error, turns_used=fa.turns_used,
-                **_workspace_isolation_evidence(workspace, command_isolation),
+        total_turns = 0
+        current_context = escalation_context
+        fa = None
+        for attempt in range(max(0, max_validation_repairs) + 1):
+            inp = FullAgentInput(
+                task=task,
+                baseline=baseline,
+                skill_index=skill_index,
+                tool_registry=default_registry(),
+                escalation_context=current_context,
+                max_turns=max_turns,
+                model_tier=ModelTier.BALANCED,
+                history=history,
+                on_event=observed_event,
+                permission_mode=permission_mode,
+                command_confirm=command_confirm,
+                command_env=command_env,
+                requires_repository_change=harness is not None and len(harness) > 0,
             )
-
-        changed = filter_acceptance_paths(fa.changed_files)
-
-        if harness is not None and len(harness) > 0:
-            acc = harness.run(workspace.root)
-            if not all_passed(acc):
-                fail = first_failure(acc)
+            try:
+                fa = execute_full_agent(inp, workspace, client)
+            except BaseException:
+                if on_checkpoint is not None:
+                    on_checkpoint("fullagent_aborted", 0, workspace.root)
+                raise
+            total_turns += fa.turns_used
+            if on_checkpoint is not None:
+                on_checkpoint(f"fullagent_{fa.finish_reason}", fa.turns_used, workspace.root)
+            if on_candidate is not None:
+                on_candidate(workspace.root)
+            if not fa.success:
+                if (
+                    fa.finish_reason == "no_changes"
+                    and attempt > 0
+                    and harness is not None
+                    and len(harness) > 0
+                ):
+                    acc = harness.run(workspace.root)
+                    fail = first_failure(acc)
+                    return RunResult(
+                        success=False, mode_used="fullagent", finish_reason="acceptance_failed",
+                        changed_files=filter_acceptance_paths(fa.changed_files),
+                        reasoning=fa.reasoning, ledger=ledger,
+                        error=str(fail.diagnostic()) if fail else "acceptance failed",
+                        turns_used=total_turns,
+                        **_workspace_isolation_evidence(workspace, command_isolation),
+                    )
                 return RunResult(
-                    success=False, mode_used="fullagent", finish_reason="acceptance_failed",
-                    changed_files=changed, reasoning=fa.reasoning, ledger=ledger,
-                    error=str(fail.diagnostic()) if fail else "acceptance failed",
-                    turns_used=fa.turns_used,
+                    success=False, mode_used="fullagent", finish_reason=fa.finish_reason,
+                    changed_files=fa.changed_files, reasoning=fa.reasoning,
+                    ledger=ledger, error=fa.error, turns_used=total_turns,
                     **_workspace_isolation_evidence(workspace, command_isolation),
                 )
+
+            changed = filter_acceptance_paths(fa.changed_files)
+            if harness is not None and len(harness) > 0:
+                acc = harness.run(workspace.root)
+                if not all_passed(acc):
+                    fail = first_failure(acc)
+                    diagnostic = str(fail.diagnostic()) if fail else "acceptance failed"
+                    if attempt < max(0, max_validation_repairs):
+                        current_context = (
+                            "Validation failed in the previous attempt. Inspect the current "
+                            "workspace and repair the implementation. "
+                            f"Diagnostic: {diagnostic[:3000]}"
+                        )
+                        continue
+                    return RunResult(
+                        success=False, mode_used="fullagent", finish_reason="acceptance_failed",
+                        changed_files=changed, reasoning=fa.reasoning, ledger=ledger,
+                        error=diagnostic, turns_used=total_turns,
+                        **_workspace_isolation_evidence(workspace, command_isolation),
+                    )
+            break
+
+        assert fa is not None
 
         # A direct answer with no repository changes has nothing to review or
         # finalize. Hidden acceptance, when supplied, has already run above.

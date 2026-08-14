@@ -59,6 +59,26 @@ def test_git_fingerprint_hashes_exact_raw_command_output(tmp_path: Path) -> None
     }
 
 
+def test_git_fingerprint_hashes_untracked_directories(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    generated = repo / "generated"
+    generated.mkdir()
+    _git(generated, "init", "-q")
+    _git(generated, "config", "user.name", "Generated Suite")
+    _git(generated, "config", "user.email", "suite@example.invalid")
+    payload = generated / "artifact.txt"
+    payload.write_text("version = 1\n")
+    _git(generated, "add", "artifact.txt")
+    _git(generated, "commit", "-qm", "baseline")
+
+    first = capture_git_fingerprint(repo)
+    payload.write_text("version = 2\n")
+    second = capture_git_fingerprint(repo)
+
+    assert first["dirty"] is True
+    assert first["untracked_sha256"] != second["untracked_sha256"]
+
+
 def test_plan_freezes_schedule_configuration_and_input_hashes(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     tasks_file = tmp_path / "tasks.json"

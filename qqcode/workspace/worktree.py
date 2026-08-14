@@ -61,7 +61,17 @@ def _sanitized_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
     clean["NO_NETWORK"] = "1"
     clean["PIP_NO_INPUT"] = "1"
     if overrides:
-        clean.update(overrides)
+        clean.update(
+            {
+                k: v
+                for k, v in overrides.items()
+                if not k.startswith(SECRET_ENV_PREFIXES)
+                and not any(s in k.upper() for s in SECRET_ENV_SUBSTRINGS)
+            }
+        )
+    # These are controller-enforced invariants, not caller-configurable hints.
+    clean["NO_NETWORK"] = "1"
+    clean["PIP_NO_INPUT"] = "1"
     return clean
 
 
@@ -366,7 +376,7 @@ class WorktreeWorkspace:
         abs_path = self.path_guard.validate(path)
         if not abs_path.is_file():
             raise FileNotFoundError(f"Not a file: {path}")
-        return abs_path.read_text(encoding="utf-8")
+        return str(abs_path.read_text(encoding="utf-8"))
 
     def write_file(self, path: str, content: str) -> None:
         abs_path = self.path_guard.validate(path)
@@ -388,20 +398,26 @@ class WorktreeWorkspace:
         cwd: str | None = None,
         timeout: float = 30.0,
         env: dict[str, str] | None = None,
+        allow_unlisted: bool = False,
     ) -> tuple[int, str, str]:
-        self.command_guard.validate(cmd)
+        self.command_guard.validate(cmd, allow_unlisted=allow_unlisted)
         work_dir = self.path_guard.validate(cwd) if cwd else self._root
 
         if self.command_isolation is not None:
-            return self.command_isolation.run(
+            isolated_result = self.command_isolation.run(
                 cmd,
                 cwd=work_dir,
                 timeout=timeout,
                 env=_sanitized_env(env),
             )
+            return (
+                int(isolated_result[0]),
+                str(isolated_result[1]),
+                str(isolated_result[2]),
+            )
 
         try:
-            result = subprocess.run(
+            process = subprocess.run(
                 cmd,
                 cwd=work_dir,
                 capture_output=True,
@@ -413,7 +429,7 @@ class WorktreeWorkspace:
         except subprocess.TimeoutExpired as exc:
             raise TimeoutError(f"Command timed out after {timeout}s: {' '.join(cmd)}") from exc
 
-        return result.returncode, result.stdout, result.stderr
+        return process.returncode, process.stdout, process.stderr
 
     def finalize(self, target: Path) -> None:
         """Copy shadow content over target, preserving target's .git directory.

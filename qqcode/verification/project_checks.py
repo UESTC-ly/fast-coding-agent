@@ -162,6 +162,8 @@ def verify_project_candidate(
     source_repo: Path,
     workspace: Workspace,
     changed_files: frozenset[str],
+    *,
+    env: dict[str, str] | None = None,
 ) -> VerificationResult:
     """Run all checks applicable to the candidate in ``workspace``."""
     try:
@@ -208,10 +210,10 @@ def verify_project_candidate(
                     ),
                 )
             started = time.monotonic()
-            env = _verification_env(source_repo)
+            check_env = _verification_env(source_repo, env)
             try:
                 exit_code, stdout, stderr = verification_workspace.run_command(
-                    list(check.command), timeout=check.timeout, env=env
+                    list(check.command), timeout=check.timeout, env=check_env
                 )
                 duration_ms = int(max(0.0, time.monotonic() - started) * 1000)
                 result = CheckResult(
@@ -367,11 +369,13 @@ def _matches(path: str, pattern: str) -> bool:
     return re.fullmatch("".join(pieces), normalized) is not None
 
 
-def _verification_env(source_repo: Path) -> dict[str, str]:
-    env: dict[str, str] = {}
+def _verification_env(
+    source_repo: Path, base_env: dict[str, str] | None = None
+) -> dict[str, str]:
+    env = dict(base_env or {})
     venv_bin = source_repo / ".venv" / "bin"
     if venv_bin.is_dir():
-        current_path = os.environ.get("PATH", "")
+        current_path = env.get("PATH", os.environ.get("PATH", ""))
         env["PATH"] = f"{venv_bin}{os.pathsep}{current_path}" if current_path else str(venv_bin)
     return env
 

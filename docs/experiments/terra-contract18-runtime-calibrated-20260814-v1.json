@@ -1,0 +1,356 @@
+{
+  "schema_version": 1,
+  "experiment_id": "terra-contract18-runtime-calibrated-20260814-v1",
+  "date": "2026-08-14",
+  "purpose": "Evaluate Automatic routing as a complete product feature against Forced Full.",
+  "model": {
+    "provider": "openai",
+    "name": "gpt-5.6-terra",
+    "reasoning_effort": "medium"
+  },
+  "design": {
+    "type": "paired-ab-ba",
+    "order_seed": 20260814,
+    "config_hash": "36fe3fdccdb14129",
+    "plan_sha256": "a5e2b0313c36ec7b5399d911b9e80234030623e92079e63b62c91631513922e9",
+    "pairs": 18,
+    "arms": 36,
+    "source_head": "a1965e8",
+    "source_branch": "feature/cli-enhancement"
+  },
+  "suite": {
+    "official_task_count": 18,
+    "simple_tasks": 10,
+    "medium_tasks": 8,
+    "canonical_source": "benchmarks/contract_suite/",
+    "run_manifest_sha256": "0c36a986c767213dff4d00bc0de1099bdc1cf95f2209d124507108efe5a294b0",
+    "run_manifest_unsealed": true,
+    "historical_run_formal_eligible": false
+  },
+  "aggregate": {
+    "automatic": {
+      "completed": 18,
+      "attempted": 18,
+      "model_calls": 59,
+      "tokens_total": 73046,
+      "duration_ms": 584040.4776610667,
+      "provider_environment_incidents": 0,
+      "retried_calls": 0,
+      "structured_output_errors": 0
+    },
+    "forced_full": {
+      "completed": 18,
+      "attempted": 18,
+      "model_calls": 99,
+      "tokens_total": 174952,
+      "duration_ms": 614161.9987890299,
+      "provider_environment_incidents": 0,
+      "retried_calls": 0,
+      "structured_output_errors": 0
+    },
+    "model_call_saving_fraction": 0.4040404040404041,
+    "token_saving_fraction": 0.5824797658786409,
+    "duration_saving_fraction": 0.04904491190818572
+  },
+  "paths": {
+    "terminal_fastpath": {
+      "attempted": 14,
+      "completed": 14
+    },
+    "direct_fullagent": {
+      "attempted": 0,
+      "completed": 0
+    },
+    "fallback_fullagent": {
+      "attempted": 4,
+      "completed": 4,
+      "reasons": {
+        "patch_operation_error": 4
+      }
+    },
+    "routing_errors": 0
+  },
+  "thresholds": {
+    "completion_non_inferiority": {
+      "risk_difference_pp": 0.0,
+      "ci_95_lower_pp": -2.7777777777777777,
+      "margin_pp": -5.0,
+      "manual_result": "pass"
+    },
+    "model_call_saving": {
+      "observed_fraction": 0.4040404040404041,
+      "paired_bootstrap_ci_95_lower": 0.21649484536082475,
+      "manual_result": "pass"
+    },
+    "terminal_false_positive_control": {
+      "terminal_attempts": 14,
+      "false_positives": 0,
+      "observed_rate": 0.0,
+      "one_sided_ci_95_upper": 0.19263617565013526,
+      "required_upper": 0.05,
+      "manual_result": "not_established"
+    }
+  },
+  "strata": {
+    "simple": {
+      "pairs": 10,
+      "terminal_fastpath": 7,
+      "fallback_fullagent": 3,
+      "automatic_calls": 38,
+      "forced_full_calls": 53,
+      "automatic_tokens": 44198,
+      "forced_full_tokens": 83217,
+      "automatic_duration_ms": 299552.2819550242,
+      "forced_full_duration_ms": 260923.85387403192
+    },
+    "medium": {
+      "pairs": 8,
+      "terminal_fastpath": 7,
+      "fallback_fullagent": 1,
+      "automatic_calls": 21,
+      "forced_full_calls": 46,
+      "automatic_tokens": 28848,
+      "forced_full_tokens": 91735,
+      "automatic_duration_ms": 284488.19570604246,
+      "forced_full_duration_ms": 353238.144914998
+    }
+  },
+  "task_results": [
+    {
+      "task_id": "cfg-flag-truthy-parse",
+      "difficulty": "simple",
+      "order": "AB",
+      "automatic_path": "fallback_fullagent",
+      "fallback_reason": "patch_operation_error",
+      "automatic_completed": true,
+      "automatic_calls": 8,
+      "automatic_tokens": 10479,
+      "forced_full_completed": true,
+      "forced_full_calls": 5,
+      "forced_full_tokens": 8739
+    },
+    {
+      "task_id": "duration-suffix-to-seconds",
+      "difficulty": "simple",
+      "order": "BA",
+      "automatic_path": "terminal_fastpath",
+      "automatic_completed": true,
+      "automatic_calls": 2,
+      "automatic_tokens": 2528,
+      "forced_full_completed": true,
+      "forced_full_calls": 6,
+      "forced_full_tokens": 9488
+    },
+    {
+      "task_id": "seq-dedupe-preserve-order",
+      "difficulty": "simple",
+      "order": "AB",
+      "automatic_path": "fallback_fullagent",
+      "fallback_reason": "patch_operation_error",
+      "automatic_completed": true,
+      "automatic_calls": 8,
+      "automatic_tokens": 9161,
+      "forced_full_completed": true,
+      "forced_full_calls": 5,
+      "forced_full_tokens": 10912
+    },
+    {
+      "task_id": "range-clamp-bounds",
+      "difficulty": "simple",
+      "order": "AB",
+      "automatic_path": "terminal_fastpath",
+      "automatic_completed": true,
+      "automatic_calls": 2,
+      "automatic_tokens": 1825,
+      "forced_full_completed": true,
+      "forced_full_calls": 5,
+      "forced_full_tokens": 6767
+    },
+    {
+      "task_id": "list-partition-predicate",
+      "difficulty": "simple",
+      "order": "BA",
+      "automatic_path": "fallback_fullagent",
+      "fallback_reason": "patch_operation_error",
+      "automatic_completed": true,
+      "automatic_calls": 8,
+      "automatic_tokens": 10308,
+      "forced_full_completed": true,
+      "forced_full_calls": 5,
+      "forced_full_tokens": 7016
+    },
+    {
+      "task_id": "text-truncate-ellipsis-width",
+      "difficulty": "simple",
+      "order": "BA",
+      "automatic_path": "terminal_fastpath",
+      "automatic_completed": true,
+      "automatic_calls": 2,
+      "automatic_tokens": 1961,
+      "forced_full_completed": true,
+      "forced_full_calls": 6,
+      "forced_full_tokens": 8954
+    },
+    {
+      "task_id": "bytes-human-readable-unit",
+      "difficulty": "simple",
+      "order": "BA",
+      "automatic_path": "terminal_fastpath",
+      "automatic_completed": true,
+      "automatic_calls": 2,
+      "automatic_tokens": 2151,
+      "forced_full_completed": true,
+      "forced_full_calls": 5,
+      "forced_full_tokens": 6989
+    },
+    {
+      "task_id": "fault-retryable-classification",
+      "difficulty": "simple",
+      "order": "BA",
+      "automatic_path": "terminal_fastpath",
+      "automatic_completed": true,
+      "automatic_calls": 2,
+      "automatic_tokens": 1676,
+      "forced_full_completed": true,
+      "forced_full_calls": 6,
+      "forced_full_tokens": 9059
+    },
+    {
+      "task_id": "csv-field-quote-escape",
+      "difficulty": "simple",
+      "order": "AB",
+      "automatic_path": "terminal_fastpath",
+      "automatic_completed": true,
+      "automatic_calls": 2,
+      "automatic_tokens": 2158,
+      "forced_full_completed": true,
+      "forced_full_calls": 5,
+      "forced_full_tokens": 8635
+    },
+    {
+      "task_id": "slug-collapse-and-trim",
+      "difficulty": "simple",
+      "order": "AB",
+      "automatic_path": "terminal_fastpath",
+      "automatic_completed": true,
+      "automatic_calls": 2,
+      "automatic_tokens": 1951,
+      "forced_full_completed": true,
+      "forced_full_calls": 5,
+      "forced_full_tokens": 6658
+    },
+    {
+      "task_id": "config-deep-merge-override",
+      "difficulty": "medium",
+      "order": "BA",
+      "automatic_path": "terminal_fastpath",
+      "automatic_completed": true,
+      "automatic_calls": 2,
+      "automatic_tokens": 3378,
+      "forced_full_completed": true,
+      "forced_full_calls": 5,
+      "forced_full_tokens": 6468
+    },
+    {
+      "task_id": "retry-backoff-schedule",
+      "difficulty": "medium",
+      "order": "BA",
+      "automatic_path": "terminal_fastpath",
+      "automatic_completed": true,
+      "automatic_calls": 2,
+      "automatic_tokens": 2372,
+      "forced_full_completed": true,
+      "forced_full_calls": 8,
+      "forced_full_tokens": 22582
+    },
+    {
+      "task_id": "querystring-repeat-and-empty",
+      "difficulty": "medium",
+      "order": "BA",
+      "automatic_path": "terminal_fastpath",
+      "automatic_completed": true,
+      "automatic_calls": 2,
+      "automatic_tokens": 2168,
+      "forced_full_completed": true,
+      "forced_full_calls": 6,
+      "forced_full_tokens": 7815
+    },
+    {
+      "task_id": "pool-state-lifecycle",
+      "difficulty": "medium",
+      "order": "BA",
+      "automatic_path": "fallback_fullagent",
+      "fallback_reason": "patch_operation_error",
+      "automatic_completed": true,
+      "automatic_calls": 7,
+      "automatic_tokens": 9709,
+      "forced_full_completed": true,
+      "forced_full_calls": 7,
+      "forced_full_tokens": 12068
+    },
+    {
+      "task_id": "diagnostic-redact-credentials",
+      "difficulty": "medium",
+      "order": "AB",
+      "automatic_path": "terminal_fastpath",
+      "automatic_completed": true,
+      "automatic_calls": 2,
+      "automatic_tokens": 2154,
+      "forced_full_completed": true,
+      "forced_full_calls": 5,
+      "forced_full_tokens": 9821
+    },
+    {
+      "task_id": "codec-roundtrip-type-fidelity",
+      "difficulty": "medium",
+      "order": "AB",
+      "automatic_path": "terminal_fastpath",
+      "automatic_completed": true,
+      "automatic_calls": 2,
+      "automatic_tokens": 3866,
+      "forced_full_completed": true,
+      "forced_full_calls": 5,
+      "forced_full_tokens": 13737
+    },
+    {
+      "task_id": "cli-flag-terminator-and-values",
+      "difficulty": "medium",
+      "order": "AB",
+      "automatic_path": "terminal_fastpath",
+      "automatic_completed": true,
+      "automatic_calls": 2,
+      "automatic_tokens": 2427,
+      "forced_full_completed": true,
+      "forced_full_calls": 5,
+      "forced_full_tokens": 9953
+    },
+    {
+      "task_id": "registry-duplicate-and-legacy-alias",
+      "difficulty": "medium",
+      "order": "AB",
+      "automatic_path": "terminal_fastpath",
+      "automatic_completed": true,
+      "automatic_calls": 2,
+      "automatic_tokens": 2774,
+      "forced_full_completed": true,
+      "forced_full_calls": 5,
+      "forced_full_tokens": 9291
+    }
+  ],
+  "runner_verdict": {
+    "gated_verdict_valid": false,
+    "formal_eligible": false,
+    "reason": "exploratory or unapproved suite is not eligible for formal gates; preflight receipts do not prove fixture readiness"
+  },
+  "raw_receipts": {
+    "local_directory": "benchmarks/results/terra-contract18-runtime-calibrated-20260814-v1",
+    "published": false,
+    "sha256": {
+      "plan.json": "b82f87b89ae0c8c7688272be1ea1e8f0a4975b49cb244c9221485bb95f835766",
+      "config.json": "3a2f7e17afb7f22113e5cdaecab6134d56df2bee759e14e51bf85ddc3826d137",
+      "preflight_receipts.jsonl": "b8e0dcb27bde9095101edd47a9939eb2790b80df414732c367aacbb5e808cacc",
+      "paired_runs.jsonl": "7d14a0e72abbfec84e862b435527dfa924b5ab4715c7c6dfbb41046801054745",
+      "analysis.json": "4c0ade24d9d0246276f80ef13eacb100a1158387e0f2c6082a9bf7df8bad0fa1"
+    }
+  }
+}

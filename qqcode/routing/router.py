@@ -72,7 +72,7 @@ class RoutingResult:
 
 
 # L0 static thresholds — defaults; override via RoutingThresholds for replay.
-MAX_FASTPATH_TASK_LENGTH = 500  # chars
+MAX_FASTPATH_TASK_LENGTH = 900  # chars
 MAX_FASTPATH_FILES = 3
 FULLMUST_KEYWORDS = frozenset({
     "refactor",
@@ -111,7 +111,7 @@ class RoutingThresholds:
     """
 
     confidence: float = 0.7        # τ — L2 escalates when L1 conf < this
-    max_task_length: int = 500     # L — L0 escalates when task longer than this
+    max_task_length: int = 900     # L — L0 escalates when task longer than this
     max_files: int = 3             # K — L2 escalates when files_hint > this
 
 
@@ -379,6 +379,7 @@ patch attempt across 1-3 files. It receives the request plus up to three prefetc
 repository files, can edit code, and supports deterministic post-patch verification.
 Give your best estimate of the relevant relative file paths. Unknown exact file names alone
 do not require FullAgent when the behavior and likely change are otherwise localized.
+Do not include test files unless the request explicitly asks to add or modify tests.
 Set needs_exploration only for broad pre-patch discovery, needs_iteration only for required
 patch-feedback cycles, and risk_level=high only for genuinely high-impact changes.
 

@@ -22,7 +22,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -178,6 +177,29 @@ def _build_baseline_repo(root: Path, tasks: tuple[ContractTask, ...]) -> str:
         _write_package_dirs(root, task.module_path)
         (root / task.module_path).write_text(task.baseline)
         (root / task.public_test_path).write_text(task.public_test)
+
+    # FastPath needs a deterministic, repository-owned check before it can
+    # terminate. Keep this surface public and task-scoped: hidden acceptance
+    # patches are evaluator material and must never be copied into the agent
+    # workspace or referenced by the project checks.
+    checks_dir = root / ".qqcode"
+    checks_dir.mkdir()
+    checks = ["version = 1"]
+    for task in tasks:
+        checks.extend(
+            (
+                "",
+                "[[checks]]",
+                f"name = {json.dumps(f'{task.task_id}-public')}",
+                f"paths = [{json.dumps(task.module_path)}]",
+                (
+                    "command = [\"python\", \"-B\", \"-m\", \"unittest\", "
+                    f"\"-q\", {json.dumps(task.public_test_path)}]"
+                ),
+                "timeout = 60",
+            )
+        )
+    (checks_dir / "checks.toml").write_text("\n".join(checks) + "\n")
 
     _git(root, "init", "-q")
     _git(root, "config", "user.email", "suite@example.invalid")

@@ -324,3 +324,40 @@ def test_project_venv_precedes_parent_path_and_provider_secret_is_removed(
     assert result.status == "verified"
     assert result.checks[0].stdout.strip() == "project-venv:ABSENT"
     assert "sk-must-not-leak" not in result.checks[0].stdout
+
+
+def test_explicit_command_environment_selects_the_task_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("VALUE = 1\n")
+    bad_bin = tmp_path / "controller-venv" / "bin"
+    good_bin = tmp_path / "task-runtime" / "bin"
+    bad_bin.mkdir(parents=True)
+    good_bin.mkdir(parents=True)
+    bad_python = bad_bin / "python"
+    good_python = good_bin / "python"
+    bad_python.write_text("#!/bin/sh\nprintf 'wrong-runtime\\n'\nexit 9\n")
+    good_python.write_text("#!/bin/sh\nprintf 'task-runtime\\n'\n")
+    bad_python.chmod(0o755)
+    good_python.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bad_bin))
+    _write_config(repo, _config(["python", "-c", "print('ignored')"]))
+
+    with WorktreeWorkspace(repo, use_git=False) as workspace:
+        inherited = verify_project_candidate(
+            repo, workspace, frozenset({"app.py"})
+        )
+    with WorktreeWorkspace(repo, use_git=False) as workspace:
+        explicit = verify_project_candidate(
+            repo,
+            workspace,
+            frozenset({"app.py"}),
+            env={"PATH": str(good_bin)},
+        )
+
+    assert inherited.status == "failed"
+    assert inherited.checks[0].stdout.strip() == "wrong-runtime"
+    assert explicit.status == "verified"
+    assert explicit.checks[0].stdout.strip() == "task-runtime"

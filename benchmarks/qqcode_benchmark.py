@@ -35,7 +35,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
@@ -1076,7 +1076,11 @@ def _ensure_venv(
     ))
 
     if not venv.exists() or not stamp.exists() or stamp.read_text().strip() != pkg_hash:
-        if not allow_create:
+        # Isolated runs may still create a standard-library-only environment:
+        # `venv` uses the trusted interpreter and executes no fixture-declared
+        # package code. Third-party runtimes must already exist before evaluator
+        # artifacts are exposed, because installing them executes build hooks.
+        if not allow_create and packages:
             raise RuntimeError(
                 "isolated experiments require a matching pre-provisioned runtime; "
                 f"refusing to execute package installers after evaluator artifacts "
@@ -1114,6 +1118,22 @@ def _workspace_env(task: dict[str, Any], workspace: Path) -> dict[str, str]:
     if src_dir.is_dir():
         python_paths.append(str(src_dir))
     env["PYTHONPATH"] = os.pathsep.join(python_paths)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _agent_command_env(
+    task: dict[str, Any], venv_python: Path
+) -> dict[str, str]:
+    """Bind agent-selected checks to the task's pre-provisioned runtime."""
+    env = dict(task["fixture"].get("runtime_environment", {}))
+    current_path = os.environ.get("PATH", "")
+    runtime_bin = str(venv_python.parent)
+    env["PATH"] = (
+        f"{runtime_bin}{os.pathsep}{current_path}"
+        if current_path
+        else runtime_bin
+    )
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
@@ -1408,6 +1428,7 @@ def _run_qqcode(
     recorder: EvidenceRecorder | None = None,
     max_turns: int = 30,
     command_isolation: ArtifactCommandIsolation | None = None,
+    command_env: dict[str, str] | None = None,
 ) -> tuple[RunResult, float]:
     """Run QQCode and return (RunResult, duration_ms).
 
@@ -1461,6 +1482,7 @@ def _run_qqcode(
             on_checkpoint=checkpoint_observer,
             max_turns=max_turns,
             command_isolation=command_isolation,
+            command_env=command_env,
         )
     finally:
         store.close()
@@ -1610,6 +1632,7 @@ def _run_one(
                 recorder=recorder,
                 max_turns=max_turns,
                 command_isolation=command_isolation,
+                command_env=_agent_command_env(task, venv_python),
             )
         except Exception as exc:
             base.error = f"agent error: {exc}"
@@ -2513,7 +2536,7 @@ def main(argv: list[str] | None = None) -> int:
             current_derivability=file_receipt(DERIVABILITY_PATH),
         )
         write_json_atomic(out_dir / "audit.json", receipt_audit)
-        return cast(dict[str, object], receipt_audit)
+        return receipt_audit
 
     # Leave an auditable incomplete receipt even if fixture fetching or setup
     # fails before the first scheduled run starts.

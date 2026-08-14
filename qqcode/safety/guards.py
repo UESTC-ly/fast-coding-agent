@@ -6,7 +6,11 @@ All workspace operations go through these guards before touching filesystem.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
+
+PermissionMode = Literal["confirm", "full"]
 
 
 class PathGuard:
@@ -70,6 +74,8 @@ class CommandGuard:
         "pwd",
         "find",
         "grep",
+        "rg",
+        "sed",
         "head",
         "tail",
         "wc",
@@ -109,6 +115,17 @@ class CommandGuard:
         "telnet",
         "ftp",
         "sftp",
+        # Shell interpreters can compose a hard-denied command, so they remain
+        # blocked even when ordinary binary allowlist checks are relaxed.
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "ksh",
+        "dash",
+        "cmd",
+        "powershell",
+        "pwsh",
     }
 
     # Dangerous flags
@@ -117,7 +134,11 @@ class CommandGuard:
         "git": {"push", "fetch", "pull", "clone"},
     }
 
-    def validate(self, cmd: list[str]) -> None:
+    @staticmethod
+    def _binary_name(cmd: Sequence[str]) -> str:
+        return Path(str(cmd[0])).name if cmd else ""
+
+    def validate(self, cmd: list[str], *, allow_unlisted: bool = False) -> None:
         """Check if command is allowed.
 
         Raises:
@@ -126,14 +147,14 @@ class CommandGuard:
         if not cmd:
             raise PermissionError("Empty command")
 
-        binary = cmd[0]
+        binary = self._binary_name(cmd)
 
         # Deny list takes precedence
         if binary in self.DENY_LIST:
             raise PermissionError(f"Command denied: {binary}")
 
         # Must be in allow list
-        if binary not in self.ALLOW_LIST:
+        if binary not in self.ALLOW_LIST and not allow_unlisted:
             raise PermissionError(f"Command not in allow list: {binary}")
 
         # Check dangerous flag combinations
@@ -142,6 +163,11 @@ class CommandGuard:
             for danger in self.DANGER_FLAGS[binary]:
                 if danger in cmd_str:
                     raise PermissionError(f"Dangerous flag blocked: {binary} {danger}")
+
+    def requires_confirmation(self, cmd: Sequence[str]) -> bool:
+        argv = [str(part) for part in cmd]
+        self.validate(argv, allow_unlisted=True)
+        return bool(argv) and self._binary_name(argv) not in self.ALLOW_LIST
 
 
 class WriteQuota:

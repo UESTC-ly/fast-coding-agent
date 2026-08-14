@@ -477,6 +477,18 @@ class TestEnvSanitization:
     def test_overrides_win(self) -> None:
         assert _sanitized_env({"CUSTOM": "v"})["CUSTOM"] == "v"
 
+    def test_secret_overrides_are_removed(self) -> None:
+        env = _sanitized_env(
+            {"OPENAI_API_KEY": "must-not-pass", "CUSTOM": "visible"}
+        )
+        assert "OPENAI_API_KEY" not in env
+        assert env["CUSTOM"] == "visible"
+
+    def test_offline_overrides_cannot_disable_safety(self) -> None:
+        env = _sanitized_env({"NO_NETWORK": "0", "PIP_NO_INPUT": "0"})
+        assert env["NO_NETWORK"] == "1"
+        assert env["PIP_NO_INPUT"] == "1"
+
     def test_secrets_never_reach_subprocess(
         self, repo: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

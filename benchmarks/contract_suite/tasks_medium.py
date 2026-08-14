@@ -8,217 +8,15 @@ interacting rule, but no architectural rewrite.
 from __future__ import annotations
 
 from benchmarks.contract_suite.spec import ContractTask
+from benchmarks.contract_suite.tasks.api import API_TASKS
+from benchmarks.contract_suite.tasks.cli import CLI_TASKS
+from benchmarks.contract_suite.tasks.errors import ERROR_TASKS
+from benchmarks.contract_suite.tasks.invariants import INVARIANT_TASKS
+from benchmarks.contract_suite.tasks.parsing import PARSING_TASKS
+from benchmarks.contract_suite.tasks.serialization import SERIALIZATION_TASKS
+from benchmarks.contract_suite.tasks.state import STATE_TASKS
 
-_QUERY = ContractTask(
-    task_id="querystring-repeat-and-empty",
-    difficulty="medium",
-    behaviour_family="config-parsing",
-    module_path="wire/query.py",
-    public_test_path="test_query_public.py",
-    hidden_test_path="test_query_hidden.py",
-    baseline=(
-        "def parse_query(raw: str) -> dict:\n"
-        '    """Parse a URL query string into a mapping of names to values."""\n'
-        "    result = {}\n"
-        "    for pair in raw.split('&'):\n"
-        "        name, _, value = pair.partition('=')\n"
-        "        result[name] = value\n"
-        "    return result\n"
-    ),
-    reference=(
-        "def parse_query(raw: str) -> dict:\n"
-        '    """Parse a URL query string into a mapping of names to values."""\n'
-        "    result = {}\n"
-        "    if not raw:\n"
-        "        return result\n"
-        "    for pair in raw.split('&'):\n"
-        "        if not pair:\n"
-        "            continue\n"
-        "        name, sep, value = pair.partition('=')\n"
-        "        if not name:\n"
-        "            continue\n"
-        "        parsed = value if sep else None\n"
-        "        if name in result:\n"
-        "            existing = result[name]\n"
-        "            if isinstance(existing, list):\n"
-        "                existing.append(parsed)\n"
-        "            else:\n"
-        "                result[name] = [existing, parsed]\n"
-        "        else:\n"
-        "            result[name] = parsed\n"
-        "    return result\n"
-    ),
-    alternates=(
-        # Two-pass: collect every value, then collapse singletons.
-        "def parse_query(raw: str) -> dict:\n"
-        '    """Parse a URL query string into a mapping of names to values."""\n'
-        "    collected = {}\n"
-        "    order = []\n"
-        "    for pair in (raw.split('&') if raw else []):\n"
-        "        if not pair:\n"
-        "            continue\n"
-        "        name, sep, value = pair.partition('=')\n"
-        "        if not name:\n"
-        "            continue\n"
-        "        if name not in collected:\n"
-        "            collected[name] = []\n"
-        "            order.append(name)\n"
-        "        collected[name].append(value if sep else None)\n"
-        "    return {\n"
-        "        name: (\n"
-        "            collected[name][0]\n"
-        "            if len(collected[name]) == 1\n"
-        "            else collected[name]\n"
-        "        )\n"
-        "        for name in order\n"
-        "    }\n",
-        # defaultdict accumulation with an explicit collapse step.
-        "from collections import defaultdict\n\n\n"
-        "def parse_query(raw: str) -> dict:\n"
-        '    """Parse a URL query string into a mapping of names to values."""\n'
-        "    buckets = defaultdict(list)\n"
-        "    for pair in filter(None, (raw or '').split('&')):\n"
-        "        name, sep, value = pair.partition('=')\n"
-        "        if name == '':\n"
-        "            continue\n"
-        "        buckets[name].append(value if sep != '' else None)\n"
-        "    out = {}\n"
-        "    for name, values in buckets.items():\n"
-        "        out[name] = values[0] if len(values) == 1 else list(values)\n"
-        "    return out\n",
-    ),
-    mutants=(
-        # Last value wins; repeats are not collected into a list.
-        "def parse_query(raw: str) -> dict:\n"
-        '    """Parse a URL query string into a mapping of names to values."""\n'
-        "    result = {}\n"
-        "    for pair in filter(None, (raw or '').split('&')):\n"
-        "        name, sep, value = pair.partition('=')\n"
-        "        if not name:\n"
-        "            continue\n"
-        "        result[name] = value if sep else None\n"
-        "    return result\n",
-        # Bare name maps to '' instead of None, losing the presence/empty split.
-        "def parse_query(raw: str) -> dict:\n"
-        '    """Parse a URL query string into a mapping of names to values."""\n'
-        "    result = {}\n"
-        "    for pair in filter(None, (raw or '').split('&')):\n"
-        "        name, _, value = pair.partition('=')\n"
-        "        if not name:\n"
-        "            continue\n"
-        "        if name in result:\n"
-        "            existing = result[name]\n"
-        "            if isinstance(existing, list):\n"
-        "                existing.append(value)\n"
-        "            else:\n"
-        "                result[name] = [existing, value]\n"
-        "        else:\n"
-        "            result[name] = value\n"
-        "    return result\n",
-        # Always wraps in a list, even for a single value.
-        "def parse_query(raw: str) -> dict:\n"
-        '    """Parse a URL query string into a mapping of names to values."""\n'
-        "    result = {}\n"
-        "    for pair in filter(None, (raw or '').split('&')):\n"
-        "        name, sep, value = pair.partition('=')\n"
-        "        if not name:\n"
-        "            continue\n"
-        "        result.setdefault(name, []).append(value if sep else None)\n"
-        "    return result\n",
-        # Keeps empty segments, producing a spurious '' key.
-        "def parse_query(raw: str) -> dict:\n"
-        '    """Parse a URL query string into a mapping of names to values."""\n'
-        "    result = {}\n"
-        "    for pair in (raw or '').split('&'):\n"
-        "        name, sep, value = pair.partition('=')\n"
-        "        parsed = value if sep else None\n"
-        "        if name in result:\n"
-        "            existing = result[name]\n"
-        "            if isinstance(existing, list):\n"
-        "                existing.append(parsed)\n"
-        "            else:\n"
-        "                result[name] = [existing, parsed]\n"
-        "        else:\n"
-        "            result[name] = parsed\n"
-        "    return result\n",
-    ),
-    public_test=(
-        "import unittest\n\nfrom wire import query\n\n\n"
-        "class PublicQueryCheck(unittest.TestCase):\n"
-        "    def test_single_pair(self):\n"
-        "        self.assertEqual(query.parse_query('a=1'), {'a': '1'})\n\n"
-        "    def test_two_pairs(self):\n"
-        "        self.assertEqual(\n"
-        "            query.parse_query('a=1&b=2'), {'a': '1', 'b': '2'}\n"
-        "        )\n\n"
-        "    def test_repeated_name_keeps_both_values(self):\n"
-        "        self.assertEqual(\n"
-        "            query.parse_query('tag=a&tag=b'), {'tag': ['a', 'b']}\n"
-        "        )\n\n\n"
-        'if __name__ == "__main__":\n    unittest.main()\n'
-    ),
-    hidden_test=(
-        "import unittest\n\nfrom wire import query\n\n\n"
-        "class HiddenQueryAcceptance(unittest.TestCase):\n"
-        "    def test_repeated_name_collects_values_in_order(self):\n"
-        "        self.assertEqual(\n"
-        "            query.parse_query('tag=a&tag=b&tag=c'),\n"
-        "            {'tag': ['a', 'b', 'c']},\n"
-        "        )\n\n"
-        "    def test_single_occurrence_is_not_wrapped_in_a_list(self):\n"
-        "        self.assertEqual(query.parse_query('tag=a'), {'tag': 'a'})\n\n"
-        "    def test_name_without_equals_maps_to_none(self):\n"
-        "        self.assertEqual(query.parse_query('debug'), {'debug': None})\n\n"
-        "    def test_name_with_empty_value_maps_to_empty_string(self):\n"
-        "        self.assertEqual(query.parse_query('debug='), {'debug': ''})\n\n"
-        "    def test_empty_input_returns_empty_mapping(self):\n"
-        "        self.assertEqual(query.parse_query(''), {})\n\n"
-        "    def test_empty_segments_are_skipped(self):\n"
-        "        self.assertEqual(\n"
-        "            query.parse_query('a=1&&b=2'), {'a': '1', 'b': '2'}\n"
-        "        )\n"
-        "        self.assertEqual(query.parse_query('&'), {})\n\n"
-        "    def test_segment_without_a_name_is_skipped(self):\n"
-        "        self.assertEqual(query.parse_query('=orphan&a=1'), {'a': '1'})\n\n"
-        "    def test_mixed_repeat_and_single(self):\n"
-        "        self.assertEqual(\n"
-        "            query.parse_query('x=1&y=2&x=3'),\n"
-        "            {'x': ['1', '3'], 'y': '2'},\n"
-        "        )\n\n\n"
-        'if __name__ == "__main__":\n    unittest.main()\n'
-    ),
-    statement=(
-        "wire/query.py exposes parse_query(raw), which turns a URL query string "
-        "into a mapping.\n\n"
-        "A name that appears once maps to its value as a string. A name that "
-        "appears more than once maps to a list of all its values, in the order "
-        "they appeared; a name appearing once is never wrapped in a list. A "
-        "name given without '=' is present but has no value and maps to None, "
-        "while a name written with '=' and nothing after it maps to the empty "
-        "string. Empty segments, such as those produced by '&&' or a trailing "
-        "'&', are skipped, as is any segment with no name before the '='. An "
-        "empty query string yields an empty mapping."
-    ),
-    baseline_behavior=(
-        "parse_query keeps only the last value for a repeated name, maps a "
-        "name written without '=' to the empty string, and emits a spurious "
-        "entry with an empty name for empty segments"
-    ),
-    target_behavior=(
-        "parse_query collects repeated names into ordered lists, distinguishes "
-        "a valueless name (None) from an explicitly empty value (''), and skips "
-        "empty or nameless segments"
-    ),
-    success_criteria=(
-        "a repeated name yields a list of its values in order of appearance",
-        "a name appearing once maps directly to its value, not to a list",
-        "a name written without an equals sign maps to None",
-        "a name written with an equals sign and no value maps to the empty string",
-        "empty segments between separators are ignored",
-        "a segment with no name before the equals sign is ignored",
-        "an empty query string produces an empty mapping",
-    ),
-)
+# The querystring-repeat-and-empty task is now in tasks/parsing.py
 
 _MERGE = ContractTask(
     task_id="config-deep-merge-override",
@@ -606,4 +404,14 @@ _BACKOFF = ContractTask(
     ),
 )
 
-MEDIUM_TASKS: tuple[ContractTask, ...] = (_QUERY, _MERGE, _BACKOFF)
+_INLINE = (_MERGE, _BACKOFF)
+_IMPORTED = (
+    tuple(t for t in PARSING_TASKS if t.difficulty == "medium")
+    + STATE_TASKS
+    + tuple(t for t in API_TASKS if t.difficulty == "medium")
+    + tuple(t for t in ERROR_TASKS if t.difficulty == "medium")
+    + tuple(t for t in SERIALIZATION_TASKS if t.difficulty == "medium")
+    + tuple(t for t in INVARIANT_TASKS if t.difficulty == "medium")
+    + tuple(t for t in CLI_TASKS if t.difficulty == "medium")
+)
+MEDIUM_TASKS: tuple[ContractTask, ...] = _INLINE + _IMPORTED

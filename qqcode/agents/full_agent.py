@@ -23,10 +23,11 @@ from qqcode.models.protocol import (
     Role,
     TextContent,
 )
+from qqcode.safety.guards import PermissionMode
 from qqcode.skills.index import SkillIndex
 from qqcode.tools.artifacts import InMemoryArtifactStore
 from qqcode.tools.builtins import default_registry
-from qqcode.tools.executor import ToolExecutor
+from qqcode.tools.executor import CommandConfirmCallback, ToolExecutor
 from qqcode.tools.registry import ToolRegistry
 from qqcode.workspace.protocol import Workspace, WorkspaceSnapshot
 
@@ -48,6 +49,10 @@ class FullAgentInput:
     # Progress callback. None keeps the loop silent, which is what batch mode
     # and every existing test expect.
     on_event: EventCallback | None = None
+    permission_mode: PermissionMode = "confirm"
+    command_confirm: CommandConfirmCallback | None = None
+    command_env: dict[str, str] | None = None
+    requires_repository_change: bool = False
 
 
 @dataclass
@@ -73,8 +78,18 @@ def execute_full_agent(
     registry = inp.tool_registry or default_registry()
     store = InMemoryArtifactStore()
 
-    spawn_cb = make_spawn_callback(workspace, client, inp.skill_index, registry)
-    executor = ToolExecutor(workspace, store, inp.skill_index, spawn_callback=spawn_cb)
+    spawn_cb = make_spawn_callback(
+        workspace, client, inp.skill_index, registry,
+        permission_mode=inp.permission_mode,
+        command_confirm=inp.command_confirm,
+        command_env=inp.command_env,
+    )
+    executor = ToolExecutor(
+        workspace, store, inp.skill_index, spawn_callback=spawn_cb,
+        permission_mode=inp.permission_mode,
+        command_confirm=inp.command_confirm,
+        command_env=inp.command_env,
+    )
 
     tools = registry.specs_for(tier="fullagent")
     graph = build_full_agent_graph(client, executor, tools, inp.model_tier, inp.on_event)
@@ -93,6 +108,8 @@ def execute_full_agent(
         "consecutive_empty": 0,
         "last_error_key": "",
         "error_streak": 0,
+        "recovery_count": 0,
+        "requires_repository_change": inp.requires_repository_change,
     }
 
     config = {"configurable": {"thread_id": str(uuid.uuid4())}}

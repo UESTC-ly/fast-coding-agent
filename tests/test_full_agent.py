@@ -62,6 +62,15 @@ def empty_completion() -> Completion:
     )
 
 
+def truncated_completion() -> Completion:
+    return Completion(
+        content=[TextContent(text="partial")],
+        stop_reason="max_tokens",
+        usage=Usage(input_tokens=50, output_tokens=50),
+        raw={},
+    )
+
+
 def tool_completion(name: str, **kwargs: Any) -> Completion:
     return Completion(
         content=[ToolUseContent(id=f"c_{name}", name=name, input=kwargs)],
@@ -122,6 +131,70 @@ class TestToolExecutor:
     def test_read_file_path_traversal_blocked(self) -> None:
         result = self.executor.execute(make_call("read_file", path="../../etc/passwd"))
         assert result.is_error
+
+    def test_unlisted_command_requires_confirmation(self) -> None:
+        result = self.executor.execute(
+            make_call("run_command", cmd=["true"])
+        )
+        assert result.is_error
+        assert "not approved" in result.content
+
+    def test_confirmed_unlisted_command_runs(self) -> None:
+        executor = ToolExecutor(
+            self.workspace,
+            self.store,
+            SkillIndex(),
+            command_confirm=lambda argv: argv[0] == "true",
+        )
+        result = executor.execute(make_call("run_command", cmd=["true"]))
+        assert not result.is_error
+        assert "exit=0" in result.content
+
+    def test_full_permission_keeps_hard_denies(self) -> None:
+        executor = ToolExecutor(
+            self.workspace, self.store, SkillIndex(), permission_mode="full"
+        )
+        result = executor.execute(
+            make_call("run_command", cmd=["curl", "https://example.com"])
+        )
+        assert result.is_error
+        assert "Command denied" in result.content
+
+    def test_full_permission_keeps_shell_interpreters_denied(self) -> None:
+        executor = ToolExecutor(
+            self.workspace, self.store, SkillIndex(), permission_mode="full"
+        )
+        result = executor.execute(make_call("run_command", cmd=["sh", "-c", "true"]))
+        assert result.is_error
+        assert "Command denied" in result.content
+
+    def test_full_permission_allows_unlisted_binary(self) -> None:
+        executor = ToolExecutor(
+            self.workspace, self.store, SkillIndex(), permission_mode="full"
+        )
+        result = executor.execute(make_call("run_command", cmd=["true"]))
+        assert not result.is_error
+        assert "exit=0" in result.content
+
+    def test_run_command_receives_configured_environment(self) -> None:
+        executor = ToolExecutor(
+            self.workspace,
+            self.store,
+            SkillIndex(),
+            command_env={"QQCODE_RUNTIME_MARKER": "configured"},
+        )
+        result = executor.execute(
+            make_call(
+                "run_command",
+                cmd=[
+                    "python3",
+                    "-c",
+                    "import os; print(os.environ['QQCODE_RUNTIME_MARKER'])",
+                ],
+            )
+        )
+        assert not result.is_error
+        assert "configured" in result.content
 
     def test_list_files_returns_paths(self) -> None:
         result = self.executor.execute(make_call("list_files"))
@@ -315,14 +388,45 @@ class TestFullAgentLoop:
         assert result.turns_used == 2
 
     def test_stuck_repeated_same_error(self) -> None:
-        # .env write fails with same error 3 times
+        # One recovery opportunity is allowed before the same error is terminal.
         client = make_client([
+            tool_completion("write_file", path=".env", content="bad"),
+            tool_completion("write_file", path=".env", content="bad"),
+            tool_completion("write_file", path=".env", content="bad"),
             tool_completion("write_file", path=".env", content="bad"),
             tool_completion("write_file", path=".env", content="bad"),
             tool_completion("write_file", path=".env", content="bad"),
         ])
         result = execute_full_agent(self._inp(), self.workspace, client)
         assert result.finish_reason == "stuck"
+
+    def test_repeated_error_allows_one_strategy_recovery(self) -> None:
+        client = make_client([
+            tool_completion("write_file", path=".env", content="bad"),
+            tool_completion("write_file", path=".env", content="bad"),
+            tool_completion("write_file", path=".env", content="bad"),
+            tool_completion("write_file", path="output.txt", content="recovered\n"),
+            finish_completion("recovered"),
+        ])
+        result = execute_full_agent(self._inp(), self.workspace, client)
+        assert result.success
+        assert self.workspace.read_file("output.txt") == "recovered\n"
+
+    def test_truncated_completion_is_not_success(self) -> None:
+        result = execute_full_agent(
+            self._inp(), self.workspace, make_client([truncated_completion()])
+        )
+        assert not result.success
+        assert result.finish_reason == "truncated"
+
+    def test_code_task_empty_finish_is_not_success(self) -> None:
+        result = execute_full_agent(
+            self._inp(requires_repository_change=True),
+            self.workspace,
+            make_client([finish_completion("claimed")]),
+        )
+        assert not result.success
+        assert result.finish_reason == "no_changes"
 
     def test_budget_exhausted_terminates(self) -> None:
         class ExhaustOnFirst:

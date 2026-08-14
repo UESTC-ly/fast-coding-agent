@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
+from qqcode.acceptance import AcceptanceHarness, AcceptanceTest
 from qqcode.memory.trace import TraceRecord, TraceStore
 from qqcode.models.billing import BilledClient, RetryPolicy
 from qqcode.models.protocol import (
@@ -143,7 +144,9 @@ def repo(tmp_path: Path) -> Path:
 def _run(repo: Path, script: list[Completion], mode: str = "auto",
          trace_store: TraceStore | None = None,
          task: str = "test task", *, max_turns: int = 30,
-         dry_run: bool = True, on_candidate: Any = None) -> tuple[Any, FakeAdapter]:
+         dry_run: bool = True, on_candidate: Any = None,
+         harness: AcceptanceHarness | None = None,
+         max_validation_repairs: int = 2) -> tuple[Any, FakeAdapter]:
     from qqcode.config import Config, ProviderConfig
     from qqcode.orchestrator import run_task
 
@@ -155,7 +158,9 @@ def _run(repo: Path, script: list[Completion], mode: str = "auto",
                return_value=(client, client._ledger)):  # noqa: SLF001
         result = run_task(task=task, repo=repo, config=config,
                           mode=mode, dry_run=dry_run, trace_store=trace_store,
-                          max_turns=max_turns, on_candidate=on_candidate)
+                          max_turns=max_turns, on_candidate=on_candidate,
+                          harness=harness,
+                          max_validation_repairs=max_validation_repairs)
     return result, adapter
 
 
@@ -221,6 +226,41 @@ class TestTryFastpath:
         )
         assert record.fastpath_attempted is True
         assert record.fastpath_success is False
+
+    def test_project_verification_uses_the_supplied_command_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from qqcode.orchestrator import _try_fastpath
+
+        root = Path(self.tmp)
+        _enable_project_checks(root)
+        bad_bin = root / "controller-venv" / "bin"
+        good_bin = root / "task-runtime" / "bin"
+        bad_bin.mkdir(parents=True)
+        good_bin.mkdir(parents=True)
+        bad_python = bad_bin / "python"
+        good_python = good_bin / "python"
+        bad_python.write_text("#!/bin/sh\nexit 9\n")
+        good_python.write_text("#!/bin/sh\nexit 0\n")
+        bad_python.chmod(0o755)
+        good_python.chmod(0o755)
+        monkeypatch.setenv("PATH", str(bad_bin))
+        client, _ = make_client([patch_ok()])
+
+        result, esc = _try_fastpath(
+            task="add docstring",
+            repo=root,
+            client=client,
+            skill_index=SkillIndex(),
+            files_hint=("main.py",),
+            harness=None,
+            dry_run=True,
+            require_verification=True,
+            command_env={"PATH": str(good_bin)},
+        )
+
+        assert result is not None and result.success
+        assert esc == ""
 
 
 def test_finalise_trace_records_subagent_tokens(tmp_path: Path) -> None:
@@ -305,6 +345,66 @@ class TestRunTaskIntegration:
         result, _ = _run(repo, [fa_write_file(), fa_finish("wrote")], mode="full")
         assert result.success
         assert "out.txt" in result.changed_files
+
+    def test_fullagent_repairs_after_acceptance_failure(self, repo: Path) -> None:
+        harness = AcceptanceHarness(
+            [
+                AcceptanceTest(
+                    name="expected-content",
+                    command=(
+                        "python3",
+                        "-c",
+                        "from pathlib import Path; "
+                        "raise SystemExit(Path('out.txt').read_text() != 'correct\\n')",
+                    ),
+                )
+            ]
+        )
+        result, adapter = _run(
+            repo,
+            [
+                fa_write_file("out.txt"),
+                fa_finish("first"),
+                Completion(
+                    content=[
+                        ToolUseContent(
+                            id="fix",
+                            name="edit_file",
+                            input={
+                                "path": "out.txt",
+                                "old_string": "result",
+                                "new_string": "correct",
+                            },
+                        )
+                    ],
+                    stop_reason="tool_use",
+                    usage=Usage(input_tokens=80, output_tokens=30),
+                    raw={},
+                ),
+                fa_finish("repaired"),
+            ],
+            mode="full",
+            harness=harness,
+            dry_run=False,
+        )
+        assert result.success
+        assert adapter.calls == 4
+        assert (repo / "out.txt").read_text() == "correct\n"
+
+    def test_fullagent_acceptance_repair_budget_is_terminal(self, repo: Path) -> None:
+        harness = AcceptanceHarness(
+            [AcceptanceTest(name="always-fails", command=("python3", "-c", "raise SystemExit(1)"))]
+        )
+        result, adapter = _run(
+            repo,
+            [fa_write_file(), fa_finish("first"), fa_finish("unchanged")],
+            mode="full",
+            harness=harness,
+            max_validation_repairs=1,
+        )
+        assert not result.success
+        assert result.finish_reason == "acceptance_failed"
+        assert adapter.calls == 3
 
     def test_failed_fullagent_candidate_is_observable_before_cleanup(
         self, repo: Path

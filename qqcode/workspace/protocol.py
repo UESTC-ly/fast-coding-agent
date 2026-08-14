@@ -87,6 +87,7 @@ class Workspace(Protocol):
         cwd: str | None = None,
         timeout: float = 30.0,
         env: dict[str, str] | None = None,
+        allow_unlisted: bool = False,
     ) -> tuple[int, str, str]:
         """Execute command in workspace.
 
