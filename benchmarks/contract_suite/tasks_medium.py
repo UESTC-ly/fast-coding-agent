@@ -10,11 +10,14 @@ from __future__ import annotations
 from benchmarks.contract_suite.spec import ContractTask
 from benchmarks.contract_suite.tasks.api import API_TASKS
 from benchmarks.contract_suite.tasks.cli import CLI_TASKS
+from benchmarks.contract_suite.tasks.concurrency import CONCURRENCY_TASKS
 from benchmarks.contract_suite.tasks.errors import ERROR_TASKS
+from benchmarks.contract_suite.tasks.filesystem import FILESYSTEM_TASKS
 from benchmarks.contract_suite.tasks.invariants import INVARIANT_TASKS
 from benchmarks.contract_suite.tasks.parsing import PARSING_TASKS
 from benchmarks.contract_suite.tasks.serialization import SERIALIZATION_TASKS
 from benchmarks.contract_suite.tasks.state import STATE_TASKS
+from benchmarks.contract_suite.tasks.validation import VALIDATION_TASKS
 
 # The querystring-repeat-and-empty task is now in tasks/parsing.py
 
@@ -413,5 +416,8 @@ _IMPORTED = (
     + tuple(t for t in SERIALIZATION_TASKS if t.difficulty == "medium")
     + tuple(t for t in INVARIANT_TASKS if t.difficulty == "medium")
     + tuple(t for t in CLI_TASKS if t.difficulty == "medium")
+    + tuple(t for t in VALIDATION_TASKS if t.difficulty == "medium")
+    + tuple(t for t in FILESYSTEM_TASKS if t.difficulty == "medium")
+    + tuple(t for t in CONCURRENCY_TASKS if t.difficulty == "medium")
 )
 MEDIUM_TASKS: tuple[ContractTask, ...] = _INLINE + _IMPORTED
