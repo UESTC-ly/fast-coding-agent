@@ -482,6 +482,54 @@ def test_anthropic_caches_the_last_tool_definition() -> None:
     assert tools[-1]["cache_control"] == {"type": "ephemeral"}
 
 
+def test_anthropic_real_tool_call_enables_rolling_conversation_cache() -> None:
+    """ReAct calls ask Anthropic to move the cache point with the transcript."""
+    client = FakeAnthropicClient(
+        anth_response([SimpleNamespace(type="text", text="done")])
+    )
+
+    anth.AnthropicAdapter(client).invoke(
+        [Msg(role=Role.USER, content=[TextContent(text="inspect the repo")])],
+        tools=[WEATHER_TOOL],
+    )
+
+    assert client.captured["cache_control"] == {"type": "ephemeral"}
+    assert client.captured["tools"][-1]["cache_control"] == {
+        "type": "ephemeral"
+    }
+
+
+def test_anthropic_single_shot_calls_do_not_enable_rolling_cache() -> None:
+    """Plain and structured one-shot calls should not pay rolling write cost."""
+    plain_client = FakeAnthropicClient(
+        anth_response([SimpleNamespace(type="text", text="done")])
+    )
+    anth.AnthropicAdapter(plain_client).invoke(
+        [Msg(role=Role.USER, content=[TextContent(text="hello")])]
+    )
+
+    structured_client = FakeAnthropicClient(
+        anth_response(
+            [
+                SimpleNamespace(
+                    type="tool_use",
+                    id="tu_1",
+                    name="report",
+                    input={"value": "x"},
+                )
+            ],
+            stop_reason="tool_use",
+        )
+    )
+    anth.AnthropicAdapter(structured_client).invoke(
+        [Msg(role=Role.USER, content=[TextContent(text="classify")])],
+        output_spec=PROBE_SPEC,
+    )
+
+    assert "cache_control" not in plain_client.captured
+    assert "cache_control" not in structured_client.captured
+
+
 def test_anthropic_preserves_thinking_blocks_for_tool_continuations() -> None:
     """Claude requires thinking signatures to be replayed before tool results."""
     content = anth.from_api_content(

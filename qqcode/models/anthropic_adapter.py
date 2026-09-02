@@ -4,7 +4,9 @@ Differences this layer absorbs:
 - Tools arrive as `tool_use` / `tool_result` content blocks, not a separate field.
 - The system prompt is a top-level parameter, not a message.
 - Structured output is a forced single tool call (`tool_choice={"type": "tool"}`).
-- Prompt caching needs explicit `cache_control` breakpoints.
+- Prompt caching uses explicit breakpoints for stable tools/system content and
+  top-level automatic caching to roll the conversation breakpoint forward on
+  real-tool ReAct calls.
 - `usage.input_tokens` EXCLUDES cache reads, unlike OpenAI's `prompt_tokens`.
   `to_usage` keeps the canonical `Usage.input_tokens` cache-exclusive so both
   providers report the same thing.
@@ -225,6 +227,17 @@ class AnthropicAdapter:
             params["tool_choice"] = {"type": "tool", "name": output_spec.tool_name}
         elif tools:
             params["tools"] = to_api_tools(tools)
+            # A real-tool call is the ReAct surface: each request appends the
+            # prior assistant turn and tool results. Anthropic's top-level
+            # cache control automatically moves a breakpoint to the last
+            # cacheable block, so the next turn can read the prior transcript
+            # and write only the new suffix. Keep the existing explicit tool
+            # and system breakpoints as stable fallback prefixes.
+            #
+            # Do not enable this for forced structured-output calls (routing
+            # and FastPath): they are single-shot and would pay a cache-write
+            # premium without a later turn to read it.
+            params["cache_control"] = CACHE_CONTROL
 
         params.update(kwargs)
 
